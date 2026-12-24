@@ -114,6 +114,11 @@ func batchCommand(ctx context.Context, args []string) error {
 			}
 			jobCfg.Output = filepath.Join(outputRoot, hub.LocalDirectoryName(normalizedRepo))
 		}
+		if len(failed) > 0 {
+			jobCfg.BatchPrefix = fmt.Sprintf("[%d/%d err:%d] ", i+1, len(q.Jobs), len(failed))
+		} else {
+			jobCfg.BatchPrefix = fmt.Sprintf("[%d/%d] ", i+1, len(q.Jobs))
+		}
 		fmt.Fprintf(os.Stderr, "\n[%d/%d] %s %s -> %s\n", i+1, len(q.Jobs), jobRepoType, normalizedRepo, jobCfg.Output)
 		if err := syncRepository(ctx, jobCfg, normalizedRepo, jobRepoType); err != nil {
 			failed = append(failed, fmt.Sprintf("%s: %v", job.Repo, err))

@@ -86,7 +86,10 @@ func getCommand(ctx context.Context, args []string) error {
 	}()
 
 	bar := progress.New(os.Stderr, remote.Size, "get "+file)
+	bar.SetConnTotal(1)
+	bar.AddActiveConn(1)
 	n, err := client.Fetch(ctx, url, progress.ProxyWriter(tmp, bar))
+	bar.AddActiveConn(-1)
 	bar.Finish()
 	if err != nil {
 		_ = tmp.Close()

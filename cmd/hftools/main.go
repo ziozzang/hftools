@@ -12,7 +12,7 @@ import (
 	"syscall"
 )
 
-const version = "0.16.0"
+const version = "0.16.1"
 
 type settings struct {
 	Endpoint              string   `json:"endpoint"`
@@ -35,6 +35,7 @@ type settings struct {
 	DryRun                bool     `json:"-"`
 	Prune                 bool     `json:"prune,omitempty"`
 	Sign                  bool     `json:"-"`
+	BatchPrefix           string   `json:"-"`
 	Filters               []string `json:"filters,omitempty"`
 }
 

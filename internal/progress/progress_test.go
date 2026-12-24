@@ -221,34 +221,40 @@ func TestRateTrackerSlidingWindowAndStall(t *testing.T) {
 	rt := newRateTracker(t0)
 
 	// 1 MiB/s for the first 2 seconds.
-	r1, eta1 := rt.update(t0.Add(1*time.Second), 1<<20)
+	r1, eta1, idle1 := rt.update(t0.Add(1*time.Second), 1<<20)
 	if math.Abs(r1-float64(1<<20)) > 1 {
 		t.Fatalf("expected ~1 MiB/s at t+1s, got %f", r1)
 	}
 	if math.Abs(eta1-float64(1<<20)) > 1 {
 		t.Fatalf("expected ~1 MiB/s eta rate at t+1s, got %f", eta1)
 	}
+	if idle1 != 0 {
+		t.Fatalf("expected idle=0 when bytes advanced, got %v", idle1)
+	}
 	rt.update(t0.Add(2*time.Second), 2<<20)
 
 	// Speed doubles to 2 MiB/s over t+2s..t+4s.
 	rt.update(t0.Add(3*time.Second), 4<<20)
-	r2, _ := rt.update(t0.Add(4*time.Second), 6<<20)
+	r2, _, _ := rt.update(t0.Add(4*time.Second), 6<<20)
 	if r2 < float64(1.8*(1<<20)) {
 		t.Fatalf("expected recent sliding-window rate near 2 MiB/s, got %f", r2)
 	}
 
-	// Stall for 3 seconds (beyond speedWindow=2s): recent speed must drop to 0.
+	// Stall for 3 seconds (beyond speedWindow=2s): recent speed must drop to 0 and idle=3s.
 	rt.update(t0.Add(5*time.Second), 6<<20)
 	rt.update(t0.Add(6*time.Second), 6<<20)
-	rStall, _ := rt.update(t0.Add(7*time.Second), 6<<20)
+	rStall, _, idleStall := rt.update(t0.Add(7*time.Second), 6<<20)
 	if rStall != 0 {
 		t.Fatalf("expected 0 rate after stall, got %f", rStall)
 	}
+	if idleStall != 3*time.Second {
+		t.Fatalf("expected 3s idle after stall, got %v", idleStall)
+	}
 
 	// Rollback (retry from zero) resets cleanly without negative speed.
-	rReset, etaReset := rt.update(t0.Add(8*time.Second), 0)
-	if rReset != 0 || etaReset != 0 {
-		t.Fatalf("expected 0 rates after rollback, got %f / %f", rReset, etaReset)
+	rReset, etaReset, idleReset := rt.update(t0.Add(8*time.Second), 0)
+	if rReset != 0 || etaReset != 0 || idleReset != 0 {
+		t.Fatalf("expected 0 rates/idle after rollback, got %f / %f / %v", rReset, etaReset, idleReset)
 	}
 }
 
@@ -282,20 +288,193 @@ func TestSparklineRendering(t *testing.T) {
 }
 
 func TestFormatTimeField(t *testing.T) {
-	if got := formatTimeField(50, 100, 10, 5*time.Second, false); got != "ETA 5s" {
+	if got, _, _ := formatTimeField(50, 100, 10, 10, 5*time.Second, 0, 0, false); got != "ETA 5s" {
 		t.Fatalf("got %q, want 'ETA 5s'", got)
 	}
-	if got := formatTimeField(50, 100, 0, 5*time.Second, false); got != "ETA --" {
+	if got, _, _ := formatTimeField(50, 100, 0, 0, 5*time.Second, 1*time.Second, 0, false); got != "ETA --" {
 		t.Fatalf("got %q, want 'ETA --'", got)
 	}
-	if got := formatTimeField(100, 100, 10, 5*time.Second, false); got != "ETA 0s" {
+	if got, stalled, severe := formatTimeField(50, 100, 0, 10, 10*time.Second, 14*time.Second, 60*time.Second, false); got != "stall 14s/1m00s" || !stalled || severe {
+		t.Fatalf("got (%q, stalled=%v, severe=%v), want ('stall 14s/1m00s', true, false)", got, stalled, severe)
+	}
+	if got, stalled, severe := formatTimeField(50, 100, 0, 0, 50*time.Second, 48*time.Second, 60*time.Second, false); got != "stall 48s/1m00s" || !stalled || !severe {
+		t.Fatalf("got (%q, stalled=%v, severe=%v), want ('stall 48s/1m00s', true, true)", got, stalled, severe)
+	}
+	if got, stalled, _ := formatTimeField(50, 100, 0, 0, 10*time.Second, 5*time.Second, 0, false); got != "stall 5s" || !stalled {
+		t.Fatalf("got (%q, stalled=%v), want ('stall 5s', true)", got, stalled)
+	}
+	if got, _, _ := formatTimeField(100, 100, 10, 10, 5*time.Second, 0, 0, false); got != "ETA 0s" {
 		t.Fatalf("got %q, want 'ETA 0s'", got)
 	}
-	if got := formatTimeField(100, 100, 10, 75*time.Second, true); got != "in 1m15s" {
+	if got, _, _ := formatTimeField(100, 100, 10, 10, 75*time.Second, 0, 0, true); got != "in 1m15s" {
 		t.Fatalf("got %q, want 'in 1m15s'", got)
 	}
-	if got := formatTimeField(42, 0, 10, 12*time.Second, false); got != "12s" {
+	if got, _, _ := formatTimeField(42, 0, 10, 10, 12*time.Second, 0, 0, false); got != "12s" {
 		t.Fatalf("got %q, want '12s'", got)
+	}
+}
+
+func TestWideTerminalPreservesLongLabelAndAlignsBars(t *testing.T) {
+	s1 := lineSpec{
+		label: "[2/10] total 3/12", done: 1200 << 20, total: 2600 << 20,
+		rate: 18 << 20, etaRate: 18 << 20, elapsed: 40 * time.Second,
+	}
+	longLabel := "fetch model-00001-of-00004.safetensors"
+	s2 := lineSpec{
+		label: longLabel, done: 310 << 20, total: 500 << 20,
+		rate: 22 << 20, etaRate: 22 << 20, elapsed: 14 * time.Second,
+		connBadge: "4/4c", spark: "▁▂▃▄▅▆▇█",
+	}
+	l1, l2 := formatTwoInteractiveLines(s1, s2, 140)
+	if !strings.Contains(l2, longLabel) {
+		t.Fatalf("expected long label %q to stay untruncated on 140-col terminal, got: %q", longLabel, l2)
+	}
+	if strings.Contains(l2, "…") {
+		t.Fatalf("unexpected truncation ellipsis on wide terminal: %q", l2)
+	}
+	idx1 := strings.Index(l1, " [")
+	idx2 := strings.Index(l2, " [")
+	if idx1 <= 0 || idx1 != idx2 {
+		t.Fatalf("expected aligned '[' columns between line1 (%d) and line2 (%d):\n%s\n%s", idx1, idx2, l1, l2)
+	}
+	if runeLen(l1) >= 140 || runeLen(l2) >= 140 {
+		t.Fatalf("lines exceeded terminal width: %d / %d", runeLen(l1), runeLen(l2))
+	}
+}
+
+func TestSegmentedProgressBar(t *testing.T) {
+	segs := []segSnapshot{
+		{done: 100, total: 100}, // complete
+		{done: 50, total: 100},  // half
+		{done: 10, total: 100},  // partial cell
+		{done: 0, total: 100},   // empty
+	}
+	bar := renderBarCells(160, 400, segs, 19) // 4*4 + 3 separators = 19
+	if runeLen(bar) != 19 {
+		t.Fatalf("segmented bar width = %d, want 19 (%q)", runeLen(bar), bar)
+	}
+	if strings.Count(bar, "│") != 3 {
+		t.Fatalf("expected 3 segment separators in %q", bar)
+	}
+	parts := strings.Split(bar, "│")
+	if parts[0] != "████" || parts[1] != "██░░" || !strings.Contains(parts[2], "▒") || parts[3] != "░░░░" {
+		t.Fatalf("unexpected segment fill: %#v", parts)
+	}
+
+	// Narrow bar falls back cleanly without panicking or exceeding width.
+	narrow := renderBarCells(160, 400, segs, 6)
+	if runeLen(narrow) != 6 {
+		t.Fatalf("narrow fallback bar width = %d, want 6 (%q)", runeLen(narrow), narrow)
+	}
+}
+
+func TestColorAndOSCTitle(t *testing.T) {
+	var buf bytes.Buffer
+	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	b := &Bar{
+		out:          &buf,
+		total:        1000,
+		label:        "total 0/1",
+		interactive:  true,
+		color:        true,
+		titleEnabled: true,
+		stop:         make(chan struct{}),
+		stopped:      make(chan struct{}),
+		started:      now,
+		lastDone:     -1,
+		tracker:      newRateTracker(now),
+		now:          func() time.Time { return now },
+		widthFunc:    func() int { return 120 },
+	}
+	sub := b.StartSub(1000, "fetch weights.safetensors")
+	sub.SetConnTotal(4)
+	sub.AddActiveConn(2)
+	sub.AddRetryingConn(1)
+	sub.SetStallTimeout(60 * time.Second)
+	sub.InitSegments([]int64{250, 250, 250, 250}, []int64{250, 125, 0, 0})
+
+	now = now.Add(1 * time.Second)
+	b.Add(375)
+	sub.Add(375)
+	b.render(false)
+	out := buf.String()
+	if !strings.Contains(out, "\x1b]0;hftools ") || !strings.Contains(out, "\x07") {
+		t.Fatalf("expected OSC title update in output: %q", out)
+	}
+	if !strings.Contains(out, ansiYellow+"2/4c ↻1"+ansiReset) {
+		t.Fatalf("expected yellow retrying badge in output: %q", out)
+	}
+	if !strings.Contains(out, "│") {
+		t.Fatalf("expected segmented bar in output: %q", out)
+	}
+
+	// Final render must reset OSC title with "\x1b]0;\x07".
+	buf.Reset()
+	sub.Finish()
+	now = now.Add(2 * time.Second)
+	b.Add(625)
+	b.render(true)
+	if !strings.Contains(buf.String(), "\x1b]0;\x07") {
+		t.Fatalf("expected OSC title reset on final render: %q", buf.String())
+	}
+}
+
+func TestRetryHistoryAndTimeSinceFailure(t *testing.T) {
+	var buf bytes.Buffer
+	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	b := &Bar{
+		out:         &buf,
+		total:       1000,
+		label:       "total 0/2",
+		interactive: true,
+		color:       true,
+		stop:        make(chan struct{}),
+		stopped:     make(chan struct{}),
+		started:     now,
+		lastDone:    -1,
+		tracker:     newRateTracker(now),
+		now:         func() time.Time { return now },
+		widthFunc:   func() int { return 150 },
+	}
+	sub := b.StartSub(500, "fetch shard.safetensors")
+	sub.SetConnTotal(4)
+	sub.AddActiveConn(3)
+	sub.AddRetryingConn(1)
+
+	// Record 3 retries at t=10s.
+	now = now.Add(10 * time.Second)
+	for i := 0; i < 3; i++ {
+		b.RecordRetry()
+		sub.RecordRetry()
+	}
+
+	// 8 seconds later: overall shows "retried 3 (8s ago)" in yellow; sub shows "3/4c ↻1/3 (8s)" in yellow.
+	now = now.Add(8 * time.Second)
+	b.Add(200)
+	sub.Add(200)
+	b.render(false)
+	out := buf.String()
+	if !strings.Contains(out, ansiYellow+"retried 3 (8s ago)"+ansiReset) {
+		t.Fatalf("expected yellow overall retry history in output: %q", out)
+	}
+	if !strings.Contains(out, ansiYellow+"3/4c ↻1/3 (8s)"+ansiReset) {
+		t.Fatalf("expected yellow file retry badge '3/4c ↻1/3 (8s)' in output: %q", out)
+	}
+
+	// 2 minutes later after recovery (retrying back to 0): badges turn dim and show elapsed time since last failure.
+	buf.Reset()
+	sub.AddRetryingConn(-1)
+	sub.AddActiveConn(1)
+	now = now.Add(2 * time.Minute)
+	b.Add(100)
+	sub.Add(100)
+	b.render(false)
+	out2 := buf.String()
+	if !strings.Contains(out2, ansiDim+"retried 3 (2m08s ago)"+ansiReset) {
+		t.Fatalf("expected dim recovered overall retry badge in output: %q", out2)
+	}
+	if !strings.Contains(out2, ansiDim+"4/4c ↻3 (2m08s)"+ansiReset) {
+		t.Fatalf("expected dim recovered file retry badge in output: %q", out2)
 	}
 }
 
@@ -305,12 +484,15 @@ func TestFormatLabelAndAdaptiveWidth(t *testing.T) {
 		t.Fatalf("unexpected truncated label: %q (len=%d)", trunc, runeLen(trunc))
 	}
 	for _, cols := range []int{50, 70, 80, 100, 120, 160} {
-		line := formatInteractiveLine("fetch model-00001-of-00004.safetensors", 512<<20, 1<<30, 25<<20, 20<<20, 10*time.Second, "▁▂▃▄▅▆▇█", 1, cols, false)
+		line := formatInteractiveLine("fetch model-00001-of-00004.safetensors", 512<<20, 1<<30, 25<<20, 20<<20, 10*time.Second, "3/4c ↻1", "▁▂▃▄▅▆▇█", 1, cols, false)
 		if runeLen(line) >= cols {
 			t.Errorf("cols=%d: rendered line length %d exceeds cols-1: %q", cols, runeLen(line), line)
 		}
 		if !strings.Contains(line, "ETA ") {
 			t.Errorf("cols=%d: expected ETA in line: %q", cols, line)
+		}
+		if cols >= 100 && !strings.Contains(line, "3/4c ↻1") {
+			t.Errorf("cols=%d: expected connection badge in line: %q", cols, line)
 		}
 	}
 }
@@ -333,6 +515,8 @@ func TestInteractiveMultiBarAndLogf(t *testing.T) {
 	}
 
 	sub := b.StartSub(500, "fetch weights.safetensors")
+	sub.SetConnTotal(4)
+	sub.AddActiveConn(4)
 	now = now.Add(1 * time.Second)
 	b.Add(250)
 	sub.Add(250)
@@ -345,18 +529,27 @@ func TestInteractiveMultiBarAndLogf(t *testing.T) {
 	if !strings.Contains(out1, "total 0/2") || !strings.Contains(out1, "fetch weights.safetensors") {
 		t.Fatalf("expected both parent and sub labels in output: %q", out1)
 	}
+	if !strings.Contains(out1, "4/4c") {
+		t.Fatalf("expected active connection badge '4/4c' in output: %q", out1)
+	}
 	if !strings.Contains(out1, "ETA ") {
 		t.Fatalf("expected ETA in interactive multi-bar output: %q", out1)
 	}
 
-	// Second render should move cursor up 1 line to overwrite line 1.
+	// Second render should move cursor up 1 line to overwrite line 1 and reflect
+	// dynamic session changes (2 active, 1 retrying).
 	buf.Reset()
+	sub.AddActiveConn(-2)
+	sub.AddRetryingConn(1)
 	now = now.Add(1 * time.Second)
 	b.Add(125)
 	sub.Add(125)
 	b.render(false)
 	if !strings.HasPrefix(buf.String(), "\x1b[1A") {
 		t.Fatalf("expected cursor-up ANSI prefix on 2-line redraw, got: %q", buf.String())
+	}
+	if !strings.Contains(buf.String(), "2/4c ↻1") {
+		t.Fatalf("expected retrying badge '2/4c ↻1' in redraw: %q", buf.String())
 	}
 
 	// Logf should clear both lines and reset renderedLines to 0.
@@ -397,6 +590,13 @@ func TestProxyReaderWriterAndNilSafety(t *testing.T) {
 	nilBar.AddCompleted(10)
 	nilBar.SetDone(10)
 	nilBar.SetLabel("x")
+	nilBar.SetConnTotal(4)
+	nilBar.AddActiveConn(1)
+	nilBar.AddRetryingConn(1)
+	nilBar.RecordRetry()
+	nilBar.InitSegments([]int64{10, 10}, []int64{5, 0})
+	nilBar.SetSegmentDone(0, 10)
+	nilBar.SetStallTimeout(time.Second)
 	nilBar.ClearSub()
 	nilBar.Logf("ignored")
 	nilBar.Finish()
@@ -404,6 +604,13 @@ func TestProxyReaderWriterAndNilSafety(t *testing.T) {
 	nilSub.AddCompleted(10)
 	nilSub.SetDone(10)
 	nilSub.SetLabel("x")
+	nilSub.SetConnTotal(4)
+	nilSub.AddActiveConn(1)
+	nilSub.AddRetryingConn(1)
+	nilSub.RecordRetry()
+	nilSub.InitSegments([]int64{10, 10}, []int64{5, 0})
+	nilSub.SetSegmentDone(0, 10)
+	nilSub.SetStallTimeout(time.Second)
 	nilSub.Finish()
 
 	var out bytes.Buffer

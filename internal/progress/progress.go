@@ -12,11 +12,23 @@ import (
 )
 
 const (
-	speedWindow   = 2 * time.Second
-	etaWindow     = 6 * time.Second
-	minRateWindow = 150 * time.Millisecond
-	sparkStep     = 500 * time.Millisecond
-	sparkHistory  = 10
+	speedWindow     = 2 * time.Second
+	etaWindow       = 6 * time.Second
+	minRateWindow   = 150 * time.Millisecond
+	sparkStep       = 500 * time.Millisecond
+	sparkHistory    = 10
+	stallShowAfter  = 3 * time.Second
+	titleMinRefresh = 500 * time.Millisecond
+)
+
+const (
+	ansiReset  = "\x1b[0m"
+	ansiDim    = "\x1b[2m"
+	ansiRed    = "\x1b[31m"
+	ansiGreen  = "\x1b[32m"
+	ansiYellow = "\x1b[33m"
+	ansiBlue   = "\x1b[34m"
+	ansiCyan   = "\x1b[36m"
 )
 
 var (
@@ -28,6 +40,158 @@ var (
 // implement Counter, and MultiCounter fans updates out to several Counters.
 type Counter interface {
 	Add(n int64)
+}
+
+// ConnTracker records live concurrent transfer session counts (active,
+// retrying, total planned sessions) and cumulative retry history for dynamic
+// status display.
+type ConnTracker interface {
+	SetConnTotal(n int64)
+	AddActiveConn(delta int64)
+	AddRetryingConn(delta int64)
+	RecordRetry()
+}
+
+// SegmentTracker records per-segment progress for multipart downloads so the
+// progress bar can render each parallel range individually.
+type SegmentTracker interface {
+	InitSegments(totals, done []int64)
+	SetSegmentDone(index int, done int64)
+	SetStallTimeout(d time.Duration)
+}
+
+type connState struct {
+	total        atomic.Int64
+	active       atomic.Int64
+	retrying     atomic.Int64
+	retried      atomic.Int64
+	lastFailNano atomic.Int64
+}
+
+func (c *connState) setTotal(n int64) {
+	if n < 0 {
+		n = 0
+	}
+	c.total.Store(n)
+}
+
+func (c *connState) addActive(delta int64)   { c.active.Add(delta) }
+func (c *connState) addRetrying(delta int64) { c.retrying.Add(delta) }
+
+func (c *connState) recordRetry(now time.Time) {
+	c.retried.Add(1)
+	c.lastFailNano.Store(now.UnixNano())
+}
+
+func (c *connState) badge(now time.Time, final bool) (text string, warn bool, dim bool) {
+	if final {
+		return "", false, false
+	}
+	total := c.total.Load()
+	active := c.active.Load()
+	if active < 0 {
+		active = 0
+	}
+	retrying := c.retrying.Load()
+	retried := c.retried.Load()
+	var sinceFail time.Duration
+	hasFail := false
+	if ts := c.lastFailNano.Load(); ts > 0 {
+		sinceFail = now.Sub(time.Unix(0, ts))
+		if sinceFail < 0 {
+			sinceFail = 0
+		}
+		hasFail = true
+	}
+
+	if total <= 0 {
+		if retried <= 0 {
+			return "", false, false
+		}
+		if hasFail {
+			recent := sinceFail < time.Minute
+			return fmt.Sprintf("retried %d (%s ago)", retried, FormatDuration(sinceFail)), recent, !recent
+		}
+		return fmt.Sprintf("retried %d", retried), false, true
+	}
+
+	base := fmt.Sprintf("%d/%dc", active, total)
+	switch {
+	case retrying > 0:
+		rPart := fmt.Sprintf("↻%d", retrying)
+		if retried > retrying {
+			rPart = fmt.Sprintf("↻%d/%d", retrying, retried)
+		}
+		if hasFail {
+			return fmt.Sprintf("%s %s (%s)", base, rPart, FormatDuration(sinceFail)), true, false
+		}
+		return fmt.Sprintf("%s %s", base, rPart), true, false
+	case retried > 0:
+		recent := hasFail && sinceFail < time.Minute
+		if hasFail {
+			return fmt.Sprintf("%s ↻%d (%s)", base, retried, FormatDuration(sinceFail)), recent, !recent
+		}
+		return fmt.Sprintf("%s ↻%d", base, retried), false, true
+	default:
+		return base, false, false
+	}
+}
+
+type segSlot struct {
+	total int64
+	done  atomic.Int64
+}
+
+type segSnapshot struct {
+	done  int64
+	total int64
+}
+
+type segmentState struct {
+	mu    sync.RWMutex
+	slots []*segSlot
+}
+
+func (s *segmentState) init(totals, done []int64) {
+	slots := make([]*segSlot, len(totals))
+	for i, tot := range totals {
+		slot := &segSlot{total: tot}
+		if i < len(done) && done[i] > 0 {
+			slot.done.Store(done[i])
+		}
+		slots[i] = slot
+	}
+	s.mu.Lock()
+	s.slots = slots
+	s.mu.Unlock()
+}
+
+func (s *segmentState) setDone(index int, done int64) {
+	s.mu.RLock()
+	var slot *segSlot
+	if index >= 0 && index < len(s.slots) {
+		slot = s.slots[index]
+	}
+	s.mu.RUnlock()
+	if slot != nil {
+		if done < 0 {
+			done = 0
+		}
+		slot.done.Store(done)
+	}
+}
+
+func (s *segmentState) snapshot() []segSnapshot {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if len(s.slots) <= 1 {
+		return nil
+	}
+	out := make([]segSnapshot, len(s.slots))
+	for i, slot := range s.slots {
+		out[i] = segSnapshot{done: slot.done.Load(), total: slot.total}
+	}
+	return out
 }
 
 type multiCounter struct {
@@ -101,30 +265,33 @@ type rateSample struct {
 	bytes int64
 }
 
-// rateTracker computes sliding-window throughput, smoothed ETA rate, and a
-// rolling sparkline of recent traffic buckets. It is owned by renderMu.
+// rateTracker computes sliding-window throughput, smoothed ETA rate, idle/stall
+// duration, and a rolling sparkline of recent traffic buckets. Owned by renderMu.
 type rateTracker struct {
-	started        time.Time
-	samples        []rateSample
-	sparkBuckets   []float64
-	sparkLastTime  time.Time
-	sparkLastBytes int64
-	lastRate       float64
-	tick           int
+	started          time.Time
+	lastProgressTime time.Time
+	lastTransferred  int64
+	samples          []rateSample
+	sparkBuckets     []float64
+	sparkLastTime    time.Time
+	sparkLastBytes   int64
+	lastRate         float64
+	tick             int
 }
 
 func newRateTracker(started time.Time) rateTracker {
 	return rateTracker{
-		started:       started,
-		samples:       []rateSample{{t: started, bytes: 0}},
-		sparkLastTime: started,
+		started:          started,
+		lastProgressTime: started,
+		samples:          []rateSample{{t: started, bytes: 0}},
+		sparkLastTime:    started,
 	}
 }
 
-// update records the cumulative transferred bytes (excluding cached/resumed
-// bytes) at time now, returning the recent speed (bytes/sec) and a smoother
-// ETA speed (bytes/sec).
-func (rt *rateTracker) update(now time.Time, transferred int64) (recentRate, etaRate float64) {
+// update records cumulative transferred bytes (excluding cached/resumed bytes)
+// at time now, returning recent speed (bytes/sec), smoother ETA speed
+// (bytes/sec), and time elapsed since the last forward byte progress.
+func (rt *rateTracker) update(now time.Time, transferred int64) (recentRate, etaRate float64, idle time.Duration) {
 	rt.tick++
 	if transferred < 0 {
 		transferred = 0
@@ -135,8 +302,19 @@ func (rt *rateTracker) update(now time.Time, transferred int64) (recentRate, eta
 		rt.sparkBuckets = nil
 		rt.sparkLastTime = now
 		rt.sparkLastBytes = transferred
+		rt.lastProgressTime = now
+		rt.lastTransferred = transferred
 		rt.lastRate = 0
-		return 0, 0
+		return 0, 0, 0
+	}
+
+	if transferred > rt.lastTransferred {
+		rt.lastTransferred = transferred
+		rt.lastProgressTime = now
+	}
+	idle = now.Sub(rt.lastProgressTime)
+	if idle < 0 {
+		idle = 0
 	}
 
 	if len(rt.samples) == 0 || now.After(rt.samples[len(rt.samples)-1].t) {
@@ -181,7 +359,7 @@ func (rt *rateTracker) update(now time.Time, transferred int64) (recentRate, eta
 		rt.sparkLastBytes = transferred
 	}
 
-	return recentRate, etaRate
+	return recentRate, etaRate, idle
 }
 
 func (rt *rateTracker) windowRate(now time.Time, transferred int64, window time.Duration) float64 {
@@ -196,10 +374,7 @@ func (rt *rateTracker) windowRate(now time.Time, transferred int64, window time.
 	dt := now.Sub(anchor.t)
 	if dt < minRateWindow {
 		dt = now.Sub(rt.started)
-		if dt <= 0 {
-			return 0
-		}
-		if transferred <= 0 {
+		if dt <= 0 || transferred <= 0 {
 			return 0
 		}
 		return float64(transferred) / dt.Seconds()
@@ -229,7 +404,6 @@ func (rt *rateTracker) sparkline(width int) string {
 	vals := make([]float64, width)
 	src := rt.sparkBuckets
 	if len(src) == 0 && rt.lastRate > 0 {
-		// Show immediate activity before the first full sparkStep elapses.
 		vals[width-1] = rt.lastRate
 	} else {
 		if len(src) > width {
@@ -270,6 +444,9 @@ type SubBar struct {
 	total        int64
 	done         atomic.Int64
 	rateBase     atomic.Int64
+	conns        connState
+	segments     segmentState
+	stallTimeout atomic.Int64 // nanoseconds
 	labelMu      sync.RWMutex
 	label        string
 	labelVersion atomic.Int64
@@ -318,6 +495,59 @@ func (s *SubBar) SetLabel(label string) {
 	s.labelVersion.Add(1)
 }
 
+func (s *SubBar) SetConnTotal(n int64) {
+	if s == nil {
+		return
+	}
+	s.conns.setTotal(n)
+}
+
+func (s *SubBar) AddActiveConn(delta int64) {
+	if s == nil {
+		return
+	}
+	s.conns.addActive(delta)
+}
+
+func (s *SubBar) AddRetryingConn(delta int64) {
+	if s == nil {
+		return
+	}
+	s.conns.addRetrying(delta)
+}
+
+func (s *SubBar) RecordRetry() {
+	if s == nil {
+		return
+	}
+	now := time.Now()
+	if s.parent != nil && s.parent.now != nil {
+		now = s.parent.now()
+	}
+	s.conns.recordRetry(now)
+}
+
+func (s *SubBar) InitSegments(totals, done []int64) {
+	if s == nil {
+		return
+	}
+	s.segments.init(totals, done)
+}
+
+func (s *SubBar) SetSegmentDone(index int, done int64) {
+	if s == nil {
+		return
+	}
+	s.segments.setDone(index, done)
+}
+
+func (s *SubBar) SetStallTimeout(d time.Duration) {
+	if s == nil {
+		return
+	}
+	s.stallTimeout.Store(int64(d))
+}
+
 func (s *SubBar) Finish() {
 	if s == nil || s.parent == nil {
 		return
@@ -332,11 +562,18 @@ type Bar struct {
 	total         int64
 	done          atomic.Int64
 	rateBase      atomic.Int64
+	conns         connState
+	segments      segmentState
+	stallTimeout  atomic.Int64 // nanoseconds
 	labelMu       sync.RWMutex
 	renderMu      sync.Mutex
 	label         string
 	labelVersion  atomic.Int64
 	interactive   bool
+	color         bool
+	titleEnabled  bool
+	lastTitleAt   time.Time
+	titleSet      bool
 	stop          chan struct{}
 	stopped       chan struct{}
 	started       time.Time
@@ -368,6 +605,13 @@ func New(out io.Writer, total int64, label string) *Bar {
 	if f, ok := out.(*os.File); ok {
 		if st, err := f.Stat(); err == nil && st.Mode()&os.ModeCharDevice != 0 {
 			b.interactive = true
+			dumb := strings.EqualFold(os.Getenv("TERM"), "dumb")
+			if !dumb && os.Getenv("NO_COLOR") == "" {
+				b.color = true
+			}
+			if !dumb && os.Getenv("HFTOOLS_NO_TITLE") == "" {
+				b.titleEnabled = true
+			}
 		}
 	}
 	go b.loop()
@@ -412,6 +656,59 @@ func (b *Bar) SetLabel(label string) {
 	b.label = label
 	b.labelMu.Unlock()
 	b.labelVersion.Add(1)
+}
+
+func (b *Bar) SetConnTotal(n int64) {
+	if b == nil {
+		return
+	}
+	b.conns.setTotal(n)
+}
+
+func (b *Bar) AddActiveConn(delta int64) {
+	if b == nil {
+		return
+	}
+	b.conns.addActive(delta)
+}
+
+func (b *Bar) AddRetryingConn(delta int64) {
+	if b == nil {
+		return
+	}
+	b.conns.addRetrying(delta)
+}
+
+func (b *Bar) RecordRetry() {
+	if b == nil {
+		return
+	}
+	now := time.Now()
+	if b.now != nil {
+		now = b.now()
+	}
+	b.conns.recordRetry(now)
+}
+
+func (b *Bar) InitSegments(totals, done []int64) {
+	if b == nil {
+		return
+	}
+	b.segments.init(totals, done)
+}
+
+func (b *Bar) SetSegmentDone(index int, done int64) {
+	if b == nil {
+		return
+	}
+	b.segments.setDone(index, done)
+}
+
+func (b *Bar) SetStallTimeout(d time.Duration) {
+	if b == nil {
+		return
+	}
+	b.stallTimeout.Store(int64(d))
 }
 
 // StartSub attaches a secondary progress bar beneath b, replacing any existing
@@ -505,6 +802,25 @@ func (b *Bar) loop() {
 	}
 }
 
+type lineSpec struct {
+	label        string
+	done         int64
+	total        int64
+	rate         float64
+	etaRate      float64
+	elapsed      time.Duration
+	idle         time.Duration
+	stallTimeout time.Duration
+	connBadge    string
+	connWarn     bool
+	connDim      bool
+	spark        string
+	segments     []segSnapshot
+	tick         int
+	final        bool
+	color        bool
+}
+
 func (b *Bar) render(final bool) {
 	b.renderMu.Lock()
 	defer b.renderMu.Unlock()
@@ -533,15 +849,17 @@ func (b *Bar) render(final bool) {
 	if transferred < 0 {
 		transferred = 0
 	}
-	recentRate, etaRate := b.tracker.update(now, transferred)
+	recentRate, etaRate, idle := b.tracker.update(now, transferred)
 	elapsed := now.Sub(b.started)
 	displayRate := recentRate
 	if final && elapsed > 0 && transferred > 0 {
 		displayRate = float64(transferred) / elapsed.Seconds()
 	}
+	connBadge, connWarn, connDim := b.conns.badge(now, final)
+	stallTimeout := time.Duration(b.stallTimeout.Load())
 
 	if !b.interactive {
-		line := formatNonInteractiveLine(label, displayDone, b.total, displayRate, etaRate, elapsed, final)
+		line := formatNonInteractiveLine(label, displayDone, b.total, displayRate, etaRate, elapsed, idle, stallTimeout, connBadge, final)
 		if final || displayDone > 0 {
 			fmt.Fprintln(b.out, line)
 		}
@@ -555,10 +873,16 @@ func (b *Bar) render(final bool) {
 		}
 	}
 
+	sparkWidth := 8
+	if cols < 90 {
+		sparkWidth = 6
+	}
+	if cols < 72 {
+		sparkWidth = 0
+	}
+
 	sub := b.sub
 	if sub != nil && !final {
-		line1 := formatInteractiveLine(label, displayDone, b.total, displayRate, etaRate, elapsed, "", b.tracker.tick, cols, false)
-
 		subDone := sub.done.Load()
 		if sub.total > 0 && subDone > sub.total {
 			subDone = sub.total
@@ -570,22 +894,33 @@ func (b *Bar) render(final bool) {
 		if subTransferred < 0 {
 			subTransferred = 0
 		}
-		subRecent, subETA := sub.tracker.update(now, subTransferred)
+		subRecent, subETA, subIdle := sub.tracker.update(now, subTransferred)
 		subElapsed := now.Sub(sub.started)
-		sparkWidth := 8
-		if cols < 90 {
-			sparkWidth = 6
-		}
-		if cols < 72 {
-			sparkWidth = 0
-		}
+		subConn, subWarn, subDim := sub.conns.badge(now, false)
+		subStall := time.Duration(sub.stallTimeout.Load())
 		spark := sub.tracker.sparkline(sparkWidth)
-		line2 := formatInteractiveLine(subLabel, subDone, sub.total, subRecent, subETA, subElapsed, spark, sub.tracker.tick, cols, false)
 
+		spec1 := lineSpec{
+			label: label, done: displayDone, total: b.total,
+			rate: displayRate, etaRate: etaRate, elapsed: elapsed,
+			idle: idle, stallTimeout: stallTimeout,
+			connBadge: connBadge, connWarn: connWarn, connDim: connDim,
+			segments: b.segments.snapshot(), tick: b.tracker.tick, color: b.color,
+		}
+		spec2 := lineSpec{
+			label: subLabel, done: subDone, total: sub.total,
+			rate: subRecent, etaRate: subETA, elapsed: subElapsed,
+			idle: subIdle, stallTimeout: subStall,
+			connBadge: subConn, connWarn: subWarn, connDim: subDim,
+			spark: spark, segments: sub.segments.snapshot(), tick: sub.tracker.tick, color: b.color,
+		}
+
+		line1, line2 := formatTwoInteractiveLines(spec1, spec2, cols)
+		titleSeq := b.maybeTitleSeq(now, spec1, &spec2, false)
 		if b.renderedLines == 2 {
-			fmt.Fprintf(b.out, "\x1b[1A\r\x1b[2K%s\n\r\x1b[2K%s", line1, line2)
+			fmt.Fprintf(b.out, "%s\x1b[1A\r\x1b[2K%s\n\r\x1b[2K%s", titleSeq, line1, line2)
 		} else {
-			fmt.Fprintf(b.out, "\r\x1b[2K%s\n\r\x1b[2K%s", line1, line2)
+			fmt.Fprintf(b.out, "%s\r\x1b[2K%s\n\r\x1b[2K%s", titleSeq, line1, line2)
 		}
 		b.renderedLines = 2
 		return
@@ -598,17 +933,19 @@ func (b *Bar) render(final bool) {
 
 	spark := ""
 	if !final {
-		sparkWidth := 8
-		if cols < 90 {
-			sparkWidth = 6
-		}
-		if cols < 72 {
-			sparkWidth = 0
-		}
 		spark = b.tracker.sparkline(sparkWidth)
 	}
-	line := formatInteractiveLine(label, displayDone, b.total, displayRate, etaRate, elapsed, spark, b.tracker.tick, cols, final)
-	fmt.Fprintf(b.out, "\r\x1b[2K%s", line)
+	spec := lineSpec{
+		label: label, done: displayDone, total: b.total,
+		rate: displayRate, etaRate: etaRate, elapsed: elapsed,
+		idle: idle, stallTimeout: stallTimeout,
+		connBadge: connBadge, connWarn: connWarn, connDim: connDim,
+		spark: spark, segments: b.segments.snapshot(), tick: b.tracker.tick,
+		final: final, color: b.color,
+	}
+	line := formatInteractiveSpec(spec, cols, 0, 0)
+	titleSeq := b.maybeTitleSeq(now, spec, nil, final)
+	fmt.Fprintf(b.out, "%s\r\x1b[2K%s", titleSeq, line)
 	if final {
 		fmt.Fprintln(b.out)
 		b.renderedLines = 0
@@ -617,131 +954,446 @@ func (b *Bar) render(final bool) {
 	}
 }
 
-func formatTimeField(done, total int64, etaRate float64, elapsed time.Duration, final bool) string {
+func (b *Bar) maybeTitleSeq(now time.Time, overall lineSpec, sub *lineSpec, final bool) string {
+	if !b.titleEnabled {
+		return ""
+	}
 	if final {
-		return "in " + FormatDuration(elapsed)
+		if !b.titleSet {
+			return ""
+		}
+		b.titleSet = false
+		return "\x1b]0;\x07"
+	}
+	if b.titleSet && now.Sub(b.lastTitleAt) < titleMinRefresh {
+		return ""
+	}
+	b.lastTitleAt = now
+	b.titleSet = true
+
+	rate := overall.rate
+	if sub != nil && sub.rate > 0 {
+		rate = sub.rate
+	}
+	timeText, _, _ := formatTimeField(overall.done, overall.total, overall.rate, overall.etaRate, overall.elapsed, overall.idle, overall.stallTimeout, false)
+	if sub != nil {
+		if subTime, stalled, _ := formatTimeField(sub.done, sub.total, sub.rate, sub.etaRate, sub.elapsed, sub.idle, sub.stallTimeout, false); stalled {
+			timeText = subTime
+		}
+	}
+	var title string
+	if overall.total > 0 {
+		pct := float64(overall.done) * 100 / float64(overall.total)
+		title = fmt.Sprintf("hftools %.0f%% • %s/s • %s", pct, formatBytes(int64(rate)), timeText)
+	} else {
+		title = fmt.Sprintf("hftools %s • %s/s", formatBytes(overall.done), formatBytes(int64(rate)))
+	}
+	return "\x1b]0;" + title + "\x07"
+}
+
+func formatTimeField(done, total int64, rate, etaRate float64, elapsed, idle, stallTimeout time.Duration, final bool) (text string, stalled bool, severe bool) {
+	if final {
+		return "in " + FormatDuration(elapsed), false, false
 	}
 	if total <= 0 {
-		return FormatDuration(elapsed)
+		return FormatDuration(elapsed), false, false
 	}
 	if done >= total {
-		return "ETA 0s"
+		return "ETA 0s", false, false
+	}
+	if rate <= 0 && idle >= stallShowAfter {
+		if stallTimeout > 0 {
+			sev := idle >= (stallTimeout*3)/4
+			return fmt.Sprintf("stall %s/%s", FormatDuration(idle), FormatDuration(stallTimeout)), true, sev
+		}
+		return "stall " + FormatDuration(idle), true, false
 	}
 	if etaRate <= 0 {
-		return "ETA --"
+		return "ETA --", false, false
 	}
 	remaining := float64(total - done)
 	secs := math.Ceil(remaining / etaRate)
 	if secs < 1 {
 		secs = 1
 	}
-	return "ETA " + FormatDuration(time.Duration(secs)*time.Second)
+	return "ETA " + FormatDuration(time.Duration(secs)*time.Second), false, false
 }
 
-func formatNonInteractiveLine(label string, done, total int64, rate, etaRate float64, elapsed time.Duration, final bool) string {
-	timeField := formatTimeField(done, total, etaRate, elapsed, final)
+func formatNonInteractiveLine(label string, done, total int64, rate, etaRate float64, elapsed, idle, stallTimeout time.Duration, connBadge string, final bool) string {
+	timeField, _, _ := formatTimeField(done, total, rate, etaRate, elapsed, idle, stallTimeout, final)
+	connPart := ""
+	if connBadge != "" {
+		connPart = " " + connBadge
+	}
 	if total > 0 {
 		pct := float64(done) * 100 / float64(total)
-		return fmt.Sprintf("%s: %6.2f%% %s/%s %s/s %s", label, pct, formatBytes(done), formatBytes(total), formatBytes(int64(rate)), timeField)
+		return fmt.Sprintf("%s: %6.2f%% %s/%s%s %s/s %s", label, pct, formatBytes(done), formatBytes(total), connPart, formatBytes(int64(rate)), timeField)
 	}
-	return fmt.Sprintf("%s: %s %s/s %s", label, formatBytes(done), formatBytes(int64(rate)), timeField)
+	return fmt.Sprintf("%s: %s%s %s/s %s", label, formatBytes(done), connPart, formatBytes(int64(rate)), timeField)
 }
 
-func formatInteractiveLine(label string, done, total int64, rate, etaRate float64, elapsed time.Duration, spark string, tick, cols int, final bool) string {
+// formatTwoInteractiveLines renders both lines using a synchronized labelWidth
+// and barWidth whenever both lines have known totals, so their progress bars
+// align vertically while giving long filenames the full available terminal width.
+func formatTwoInteractiveLines(s1, s2 lineSpec, cols int) (string, string) {
+	if s1.total <= 0 || s2.total <= 0 {
+		return formatInteractiveSpec(s1, cols, 0, 0), formatInteractiveSpec(s2, cols, 0, 0)
+	}
 	maxWidth := cols - 1
 	if maxWidth < 32 {
 		maxWidth = 32
 	}
-	timeField := formatTimeField(done, total, etaRate, elapsed, final)
-	rateStr := formatBytes(int64(rate)) + "/s"
+	r1 := buildRightParts(s1, maxWidth)
+	r2 := buildRightParts(s2, maxWidth)
+	rem1 := maxWidth - runeLen(r1.plain) - 4
+	rem2 := maxWidth - runeLen(r2.plain) - 4
+	rem := minInt(rem1, rem2)
+	needed := maxInt(runeLen(s1.label), runeLen(s2.label))
+	labelWidth, barWidth := allocateLabelAndBar(rem, needed)
+	return renderDeterminateSpec(s1, r1, labelWidth, barWidth, maxWidth),
+		renderDeterminateSpec(s2, r2, labelWidth, barWidth, maxWidth)
+}
 
-	if total <= 0 {
-		spin := string(spinnerRunes[tick%len(spinnerRunes)])
-		if final {
-			spin = "✓"
-		}
-		tail := fmt.Sprintf("%s %s", formatBytes(done), rateStr)
-		if spark != "" {
-			tail += " " + spark
-		}
-		tail += " " + timeField
-		labelWidth := maxWidth - runeLen(tail) - 3
-		if labelWidth < 8 {
-			labelWidth = 8
-		}
-		if labelWidth > 32 {
-			labelWidth = 32
-		}
-		line := fmt.Sprintf("%s %s %s", spin, formatLabel(label, labelWidth), tail)
-		return clampRunes(line, maxWidth)
+func formatInteractiveLine(label string, done, total int64, rate, etaRate float64, elapsed time.Duration, connBadge, spark string, tick, cols int, final bool) string {
+	return formatInteractiveSpec(lineSpec{
+		label: label, done: done, total: total,
+		rate: rate, etaRate: etaRate, elapsed: elapsed,
+		connBadge: connBadge, spark: spark, tick: tick, final: final,
+	}, cols, 0, 0)
+}
+
+func formatInteractiveSpec(s lineSpec, cols, forcedLabelWidth, forcedBarWidth int) string {
+	maxWidth := cols - 1
+	if maxWidth < 32 {
+		maxWidth = 32
 	}
+	if s.total <= 0 {
+		return renderIndeterminateSpec(s, maxWidth)
+	}
+	right := buildRightParts(s, maxWidth)
+	rem := maxWidth - runeLen(right.plain) - 4
+	labelWidth, barWidth := forcedLabelWidth, forcedBarWidth
+	if labelWidth <= 0 || barWidth <= 0 {
+		labelWidth, barWidth = allocateLabelAndBar(rem, runeLen(s.label))
+	}
+	return renderDeterminateSpec(s, right, labelWidth, barWidth, maxWidth)
+}
 
-	pct := float64(done) * 100 / float64(total)
+type rightParts struct {
+	plain   string
+	colored string
+}
+
+func buildRightParts(s lineSpec, maxWidth int) rightParts {
+	pct := float64(s.done) * 100 / float64(s.total)
 	pctStr := fmt.Sprintf("%6.2f%%", pct)
-	bytesStr := fmt.Sprintf("%s/%s", formatBytes(done), formatBytes(total))
+	bytesStr := fmt.Sprintf("%s/%s", formatBytes(s.done), formatBytes(s.total))
+	rateStr := formatBytes(int64(s.rate)) + "/s"
+	timeStr, stalled, severe := formatTimeField(s.done, s.total, s.rate, s.etaRate, s.elapsed, s.idle, s.stallTimeout, s.final)
 
-	buildRight := func(sp string, includeBytes bool) string {
-		parts := []string{pctStr}
+	assemble := func(conn, sp string, includeBytes bool) rightParts {
+		plainParts := []string{pctStr}
+		colorParts := []string{pctStr}
 		if includeBytes {
-			parts = append(parts, bytesStr)
+			plainParts = append(plainParts, bytesStr)
+			colorParts = append(colorParts, bytesStr)
 		}
-		parts = append(parts, rateStr)
+		if conn != "" {
+			plainParts = append(plainParts, conn)
+			if s.color {
+				c := ansiGreen
+				switch {
+				case s.connWarn:
+					c = ansiYellow
+				case s.connDim:
+					c = ansiDim
+				}
+				colorParts = append(colorParts, c+conn+ansiReset)
+			} else {
+				colorParts = append(colorParts, conn)
+			}
+		}
+		plainParts = append(plainParts, rateStr)
+		colorParts = append(colorParts, rateStr)
 		if sp != "" {
-			parts = append(parts, sp)
+			plainParts = append(plainParts, sp)
+			if s.color {
+				colorParts = append(colorParts, colorizeSpark(sp))
+			} else {
+				colorParts = append(colorParts, sp)
+			}
 		}
-		parts = append(parts, timeField)
-		return strings.Join(parts, " ")
+		plainParts = append(plainParts, timeStr)
+		if s.color {
+			switch {
+			case s.final:
+				colorParts = append(colorParts, ansiGreen+timeStr+ansiReset)
+			case severe:
+				colorParts = append(colorParts, ansiRed+timeStr+ansiReset)
+			case stalled:
+				colorParts = append(colorParts, ansiYellow+timeStr+ansiReset)
+			default:
+				colorParts = append(colorParts, timeStr)
+			}
+		} else {
+			colorParts = append(colorParts, timeStr)
+		}
+		return rightParts{
+			plain:   strings.Join(plainParts, " "),
+			colored: strings.Join(colorParts, " "),
+		}
 	}
 
+	spark := s.spark
+	conn := s.connBadge
 	includeBytes := true
-	right := buildRight(spark, includeBytes)
-	// Budget remaining for "<label> [<bar>] "
-	rem := maxWidth - runeLen(right) - 4 // spaces + brackets
+	rp := assemble(conn, spark, includeBytes)
+	rem := maxWidth - runeLen(rp.plain) - 4
 	if rem < 18 && spark != "" {
 		spark = ""
-		right = buildRight("", includeBytes)
-		rem = maxWidth - runeLen(right) - 4
+		rp = assemble(conn, "", includeBytes)
+		rem = maxWidth - runeLen(rp.plain) - 4
+	}
+	if rem < 16 && conn != "" {
+		conn = ""
+		rp = assemble("", "", includeBytes)
+		rem = maxWidth - runeLen(rp.plain) - 4
 	}
 	if rem < 14 {
 		includeBytes = false
-		right = buildRight("", includeBytes)
-		rem = maxWidth - runeLen(right) - 4
+		rp = assemble("", "", includeBytes)
 	}
+	return rp
+}
 
-	barWidth := 20
-	labelWidth := 24
+// allocateLabelAndBar uses all available horizontal width so long filenames
+// stay untruncated on wide terminals and progress bars expand smoothly up to 36
+// columns while keeping narrow terminals readable.
+func allocateLabelAndBar(rem, neededLabel int) (labelWidth, barWidth int) {
+	if rem <= 12 {
+		return maxInt(6, rem-6), 6
+	}
+	const (
+		minBar       = 16
+		preferredBar = 28
+		maxBar       = 36
+	)
 	switch {
-	case rem >= 54:
-		barWidth = 24
-		labelWidth = minInt(32, rem-barWidth)
-	case rem >= 34:
-		barWidth = 18
-		labelWidth = rem - barWidth
-	case rem >= 22:
+	case rem < 22:
+		barWidth = 8
+		labelWidth = maxInt(6, rem-barWidth)
+	case rem < 32:
 		barWidth = 12
 		labelWidth = rem - barWidth
-	case rem >= 14:
-		barWidth = 8
-		labelWidth = rem - barWidth
+	case neededLabel+preferredBar <= rem:
+		// Plenty of room: never truncate the label, keep a stable floor so short
+		// labels do not jitter, and let the bar grow nicely up to maxBar.
+		floor := minInt(20, rem-preferredBar)
+		labelWidth = maxInt(neededLabel, floor)
+		barWidth = minInt(maxBar, rem-labelWidth)
+	case neededLabel+minBar <= rem:
+		// Fit the full label untruncated by flexing the bar between minBar and preferredBar.
+		labelWidth = neededLabel
+		barWidth = rem - labelWidth
 	default:
-		barWidth = 6
-		labelWidth = maxInt(6, rem-barWidth)
+		// Very long label relative to terminal width: preserve minBar and give
+		// the rest to the middle-truncated label.
+		barWidth = minBar
+		labelWidth = rem - barWidth
 	}
+	return labelWidth, barWidth
+}
 
-	filled := int(pct * float64(barWidth) / 100)
-	if filled < 0 {
-		filled = 0
+func renderDeterminateSpec(s lineSpec, right rightParts, labelWidth, barWidth, maxWidth int) string {
+	lbl := formatLabel(s.label, labelWidth)
+	plainBar := renderBarCells(s.done, s.total, s.segments, barWidth)
+	plainLine := fmt.Sprintf("%s [%s] %s", lbl, plainBar, right.plain)
+	if runeLen(plainLine) > maxWidth {
+		return clampRunes(plainLine, maxWidth)
 	}
-	if filled > barWidth {
-		filled = barWidth
+	if !s.color {
+		return plainLine
 	}
-	line := fmt.Sprintf("%s [%s%s] %s",
-		formatLabel(label, labelWidth),
-		strings.Repeat("█", filled),
-		strings.Repeat("░", barWidth-filled),
-		right,
-	)
-	return clampRunes(line, maxWidth)
+	coloredBar := colorizeBar(plainBar, barFillColor(s))
+	return fmt.Sprintf("%s %s[%s%s%s]%s %s", lbl, ansiDim, ansiReset, coloredBar, ansiDim, ansiReset, right.colored)
+}
+
+func renderIndeterminateSpec(s lineSpec, maxWidth int) string {
+	spin := string(spinnerRunes[s.tick%len(spinnerRunes)])
+	if s.final {
+		spin = "✓"
+	}
+	timeStr, _, _ := formatTimeField(s.done, 0, s.rate, s.etaRate, s.elapsed, s.idle, s.stallTimeout, s.final)
+	rateStr := formatBytes(int64(s.rate)) + "/s"
+	parts := []string{formatBytes(s.done)}
+	if s.connBadge != "" {
+		parts = append(parts, s.connBadge)
+	}
+	parts = append(parts, rateStr)
+	if s.spark != "" {
+		parts = append(parts, s.spark)
+	}
+	parts = append(parts, timeStr)
+	tail := strings.Join(parts, " ")
+	avail := maxWidth - runeLen(tail) - 3
+	labelWidth := minInt(maxInt(runeLen(s.label), 16), maxInt(8, avail))
+	plainLine := fmt.Sprintf("%s %s %s", spin, formatLabel(s.label, labelWidth), tail)
+	return clampRunes(plainLine, maxWidth)
+}
+
+func renderBarCells(done, total int64, segments []segSnapshot, width int) string {
+	if width <= 0 {
+		return ""
+	}
+	if len(segments) > 1 {
+		// Render per-segment sub-bars separated by '│' when each segment has at
+		// least 3 cells, or packed without separators when at least 2 cells.
+		n := len(segments)
+		if width >= n*3+(n-1) {
+			return renderSegmentedCells(segments, width, true)
+		}
+		if width >= n*2 {
+			return renderSegmentedCells(segments, width, false)
+		}
+	}
+	pct := float64(done) / float64(total)
+	if pct < 0 {
+		pct = 0
+	}
+	if pct > 1 {
+		pct = 1
+	}
+	filled := int(pct * float64(width))
+	if filled > width {
+		filled = width
+	}
+	return strings.Repeat("█", filled) + strings.Repeat("░", width-filled)
+}
+
+func renderSegmentedCells(segments []segSnapshot, width int, sep bool) string {
+	n := len(segments)
+	avail := width
+	if sep {
+		avail -= n - 1
+	}
+	base := avail / n
+	extra := avail % n
+	var sb strings.Builder
+	for i, seg := range segments {
+		if sep && i > 0 {
+			sb.WriteRune('│')
+		}
+		w := base
+		if i < extra {
+			w++
+		}
+		if w <= 0 {
+			continue
+		}
+		var frac float64
+		if seg.total > 0 {
+			frac = float64(seg.done) / float64(seg.total)
+		} else {
+			frac = 1
+		}
+		if frac < 0 {
+			frac = 0
+		}
+		if frac > 1 {
+			frac = 1
+		}
+		exact := frac * float64(w)
+		filled := int(math.Floor(exact))
+		if seg.done >= seg.total && seg.total > 0 {
+			filled = w
+		}
+		if filled > w {
+			filled = w
+		}
+		sb.WriteString(strings.Repeat("█", filled))
+		rem := w - filled
+		if rem > 0 {
+			if seg.done > 0 && exact-float64(filled) > 0.01 {
+				sb.WriteRune('▒')
+				rem--
+			}
+			sb.WriteString(strings.Repeat("░", rem))
+		}
+	}
+	return sb.String()
+}
+
+func barFillColor(s lineSpec) string {
+	if s.final || (s.total > 0 && s.done >= s.total) {
+		return ansiGreen
+	}
+	if s.idle >= stallShowAfter && s.rate == 0 {
+		return ansiYellow
+	}
+	lower := strings.ToLower(s.label)
+	for _, prefix := range []string{"hash ", "scan ", "check ", "verify "} {
+		if strings.HasPrefix(lower, prefix) || strings.Contains(lower, "] verify ") {
+			return ansiBlue
+		}
+	}
+	return ansiCyan
+}
+
+func colorizeBar(plain, fillColor string) string {
+	var sb strings.Builder
+	cur := ""
+	setColor := func(c string) {
+		if cur == c {
+			return
+		}
+		if cur != "" {
+			sb.WriteString(ansiReset)
+		}
+		if c != "" {
+			sb.WriteString(c)
+		}
+		cur = c
+	}
+	for _, r := range plain {
+		switch r {
+		case '█', '▒':
+			setColor(fillColor)
+		case '░', '│':
+			setColor(ansiDim)
+		default:
+			setColor("")
+		}
+		sb.WriteRune(r)
+	}
+	setColor("")
+	return sb.String()
+}
+
+func colorizeSpark(plain string) string {
+	var sb strings.Builder
+	cur := ""
+	setColor := func(c string) {
+		if cur == c {
+			return
+		}
+		if cur != "" {
+			sb.WriteString(ansiReset)
+		}
+		if c != "" {
+			sb.WriteString(c)
+		}
+		cur = c
+	}
+	for _, r := range plain {
+		if r == '·' {
+			setColor(ansiDim)
+		} else {
+			setColor(ansiCyan)
+		}
+		sb.WriteRune(r)
+	}
+	setColor("")
+	return sb.String()
 }
 
 func formatLabel(label string, width int) string {

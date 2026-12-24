@@ -346,10 +346,12 @@ func syncRepository(ctx context.Context, cfg settings, repoID string, repoType h
 	if err := saveDownloadCheckpoint(manifestPath, root, m); err != nil {
 		return err
 	}
-	overall := progress.New(os.Stderr, total, fmt.Sprintf("total %d/%d", cachedFiles, len(files)))
+	syncStarted := time.Now()
+	overall := progress.New(os.Stderr, total, fmt.Sprintf("%stotal %d/%d", cfg.BatchPrefix, cachedFiles, len(files)))
 	overall.SetDone(cachedBytes)
+	overall.SetStallTimeout(time.Duration(cfg.StallTimeoutSeconds) * time.Second)
 	defer overall.Finish()
-	var networkBytes, resumedBytes atomic.Int64
+	var networkBytes, resumedBytes, retryCount, lastRetryNano atomic.Int64
 	d := download.Downloader{Client: client, Root: root, StateDir: stateDir, TempDir: filepath.Join(root, "tmp"), RepoType: repoType, Options: download.Options{
 		Parts: cfg.Parts, MultipartThreshold: cfg.MultipartThreshold, BufferSize: cfg.BufferSize,
 		Retries:      cfg.Retries,
@@ -360,6 +362,11 @@ func syncRepository(ctx context.Context, cfg settings, repoID string, repoType h
 	}, Progress: overall,
 		OnNetworkBytes: func(n int64) { networkBytes.Add(n) },
 		OnResumedBytes: func(n int64) { resumedBytes.Add(n) },
+		OnRetry: func() {
+			retryCount.Add(1)
+			lastRetryNano.Store(time.Now().UnixNano())
+			overall.RecordRetry()
+		},
 	}
 	completedFiles := cachedFiles
 	var skipped int64
@@ -382,7 +389,7 @@ func syncRepository(ctx context.Context, cfg settings, repoID string, repoType h
 			}
 			verifiedExisting++
 			completedFiles++
-			overall.SetLabel(fmt.Sprintf("total %d/%d", completedFiles, len(files)))
+			overall.SetLabel(fmt.Sprintf("%stotal %d/%d", cfg.BatchPrefix, completedFiles, len(files)))
 			m.UpdatedAt = time.Now().UTC()
 			if err := saveDownloadCheckpoint(manifestPath, root, m); err != nil {
 				return err
@@ -390,7 +397,7 @@ func syncRepository(ctx context.Context, cfg settings, repoID string, repoType h
 			overall.Logf("[%d/%d] verified existing %s\n", i+1, len(files), remote.Path)
 			continue
 		}
-		overall.SetLabel(fmt.Sprintf("total %d/%d", completedFiles, len(files)))
+		overall.SetLabel(fmt.Sprintf("%stotal %d/%d", cfg.BatchPrefix, completedFiles, len(files)))
 		overall.Logf("[%d/%d] fetching %s (%s)\n", i+1, len(files), remote.Path, humanBytes(remote.Size))
 		hashes, err := d.Download(ctx, repoID, info.SHA, remote)
 		if err != nil {
@@ -402,7 +409,7 @@ func syncRepository(ctx context.Context, cfg settings, repoID string, repoType h
 		}
 		downloadedFiles++
 		completedFiles++
-		overall.SetLabel(fmt.Sprintf("total %d/%d", completedFiles, len(files)))
+		overall.SetLabel(fmt.Sprintf("%stotal %d/%d", cfg.BatchPrefix, completedFiles, len(files)))
 		m.UpdatedAt = time.Now().UTC()
 		if err := saveDownloadCheckpoint(manifestPath, root, m); err != nil {
 			return err
@@ -445,10 +452,24 @@ func syncRepository(ctx context.Context, cfg settings, repoID string, repoType h
 	if err := saveDownloadCheckpoint(manifestPath, root, m); err != nil {
 		return err
 	}
-	overall.SetLabel(fmt.Sprintf("complete %d/%d", len(files), len(files)))
+	overall.SetLabel(fmt.Sprintf("%scomplete %d/%d", cfg.BatchPrefix, len(files), len(files)))
 	overall.Finish()
-	fmt.Fprintf(os.Stderr, "complete: %d files • cached %d (%s) • verified existing %d • downloaded %d • network %s • resumed %s\n",
-		len(files), cachedFiles, humanBytes(skipped), verifiedExisting, downloadedFiles, humanBytes(networkBytes.Load()), humanBytes(resumedBytes.Load()))
+	elapsed := time.Since(syncStarted)
+	netBytes := networkBytes.Load()
+	extra := fmt.Sprintf(" • elapsed %s", progress.FormatDuration(elapsed))
+	if netBytes > 0 && elapsed > 0 {
+		avgRate := int64(float64(netBytes) / elapsed.Seconds())
+		extra += fmt.Sprintf(" • avg %s/s", humanBytes(avgRate))
+	}
+	if r := retryCount.Load(); r > 0 {
+		if ts := lastRetryNano.Load(); ts > 0 {
+			extra += fmt.Sprintf(" • retries %d (last %s ago)", r, progress.FormatDuration(time.Since(time.Unix(0, ts))))
+		} else {
+			extra += fmt.Sprintf(" • retries %d", r)
+		}
+	}
+	fmt.Fprintf(os.Stderr, "complete: %d files • cached %d (%s) • verified existing %d • downloaded %d • network %s • resumed %s%s\n",
+		len(files), cachedFiles, humanBytes(skipped), verifiedExisting, downloadedFiles, humanBytes(netBytes), humanBytes(resumedBytes.Load()), extra)
 	fmt.Fprintf(os.Stderr, "saved to %s\n", root)
 	if cfg.Sign {
 		if err := autoSignRepo(root, stateDir); err != nil {

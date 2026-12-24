@@ -65,6 +65,7 @@ type Downloader struct {
 	Progress       *progress.Bar
 	OnNetworkBytes func(int64)
 	OnResumedBytes func(int64)
+	OnRetry        func()
 }
 
 type tracker struct {
@@ -165,6 +166,8 @@ func (d *Downloader) Download(ctx context.Context, repoID, commitSHA string, rem
 	contribution.Store(already)
 	var fileBar *progress.SubBar
 	var counter progress.Counter = bar
+	var conns progress.ConnTracker = bar
+	var segs progress.SegmentTracker = bar
 	if ownedBar {
 		bar.SetDone(already)
 	} else {
@@ -173,6 +176,21 @@ func (d *Downloader) Download(ctx context.Context, repoID, commitSHA string, rem
 		fileBar.SetDone(already)
 		defer fileBar.Finish()
 		counter = progress.MultiCounter(bar, fileBar)
+		conns = fileBar
+		segs = fileBar
+	}
+	segs.SetStallTimeout(d.Options.StallTimeout)
+	if len(ps.Segments) > 0 {
+		conns.SetConnTotal(int64(len(ps.Segments)))
+		if len(ps.Segments) > 1 {
+			totals := make([]int64, len(ps.Segments))
+			doneInit := make([]int64, len(ps.Segments))
+			for i, s := range ps.Segments {
+				totals[i] = s.End - s.Start + 1
+				doneInit[i] = s.Next - s.Start
+			}
+			segs.InitSegments(totals, doneInit)
+		}
 	}
 	if already > 0 && d.OnResumedBytes != nil {
 		d.OnResumedBytes(already)
@@ -190,17 +208,18 @@ func (d *Downloader) Download(ctx context.Context, repoID, commitSHA string, rem
 		if ps.Segments[i].Next > ps.Segments[i].End {
 			continue
 		}
+		segOrigin := ps.Segments[i].Start
 		wg.Add(1)
-		go func(index int) {
+		go func(index int, origin int64) {
 			defer wg.Done()
-			if err := d.downloadSegment(workCtx, f, repoID, commitSHA, remote.Path, t, index, bar, counter, &contribution); err != nil {
+			if err := d.downloadSegment(workCtx, f, repoID, commitSHA, remote.Path, t, index, origin, bar, counter, conns, segs, &contribution); err != nil {
 				select {
 				case errCh <- err:
 				default:
 				}
 				cancel()
 			}
-		}(i)
+		}(i, segOrigin)
 	}
 	wg.Wait()
 	close(errCh)
@@ -251,6 +270,11 @@ func (d *Downloader) Download(ctx context.Context, repoID, commitSHA string, rem
 		_ = os.Remove(workDir)
 		_ = removeIfEmpty(tmpRoot)
 		if resumed && ctx.Err() == nil {
+			if d.OnRetry != nil {
+				d.OnRetry()
+			} else if !ownedBar {
+				bar.RecordRetry()
+			}
 			if !ownedBar {
 				bar.Add(-contribution.Load())
 				bar.Logf("warning: resumed bytes for %s failed final hash; retrying the file from zero\n", remote.Path)
@@ -275,7 +299,7 @@ func (d *Downloader) Download(ctx context.Context, repoID, commitSHA string, rem
 	return hashes, nil
 }
 
-func (d *Downloader) downloadSegment(ctx context.Context, f *os.File, repoID, commitSHA, remotePath string, t *tracker, index int, bar *progress.Bar, counter progress.Counter, contribution *atomic.Int64) error {
+func (d *Downloader) downloadSegment(ctx context.Context, f *os.File, repoID, commitSHA, remotePath string, t *tracker, index int, segOrigin int64, bar *progress.Bar, counter progress.Counter, conns progress.ConnTracker, segs progress.SegmentTracker, contribution *atomic.Int64) error {
 	bufSize := d.Options.BufferSize
 	if bufSize < 32<<10 {
 		bufSize = 32 << 10
@@ -316,6 +340,10 @@ func (d *Downloader) downloadSegment(ctx context.Context, f *os.File, repoID, co
 		}
 
 		done, err := func() (bool, error) {
+			if conns != nil {
+				conns.AddActiveConn(1)
+				defer conns.AddActiveConn(-1)
+			}
 			req, err := d.Client.NewDownloadRequest(attemptCtx, rawURL, start, end)
 			if err != nil {
 				return false, err
@@ -365,6 +393,9 @@ func (d *Downloader) downloadSegment(ctx context.Context, f *os.File, repoID, co
 					if counter != nil {
 						counter.Add(int64(n))
 					}
+					if segs != nil {
+						segs.SetSegmentDone(index, pos-segOrigin)
+					}
 					contribution.Add(int64(n))
 					if d.OnNetworkBytes != nil {
 						d.OnNetworkBytes(int64(n))
@@ -412,6 +443,12 @@ func (d *Downloader) downloadSegment(ctx context.Context, f *os.File, repoID, co
 		after, _ := t.bounds(index)
 		if after > start {
 			failures = 0
+			if conns != nil {
+				conns.RecordRetry()
+			}
+			if d.OnRetry != nil {
+				d.OnRetry()
+			}
 			bar.Logf("%s: %v; reconnecting to resume at %s\n", remotePath, lastErr, formatSize(after))
 			continue
 		}
@@ -419,12 +456,27 @@ func (d *Downloader) downloadSegment(ctx context.Context, f *os.File, repoID, co
 		if !unlimited && failures > retries {
 			break
 		}
+		if conns != nil {
+			conns.RecordRetry()
+		}
+		if d.OnRetry != nil {
+			d.OnRetry()
+		}
 		delay := hub.RetryDelay(failures-1, minWait, maxWait)
 		bar.Logf("%s: %v; retrying in %s (resume at %s)\n", remotePath, lastErr, delay.Round(time.Millisecond), formatSize(after))
+		if conns != nil {
+			conns.AddRetryingConn(1)
+		}
 		select {
 		case <-ctx.Done():
+			if conns != nil {
+				conns.AddRetryingConn(-1)
+			}
 			return ctx.Err()
 		case <-time.After(delay):
+			if conns != nil {
+				conns.AddRetryingConn(-1)
+			}
 		}
 	}
 	return fmt.Errorf("download %q segment %d failed after %d consecutive attempt(s): %w", remotePath, index+1, failures, lastErr)

@@ -234,9 +234,12 @@ func (c *Client) uploadLFS(ctx context.Context, repoType RepoType, repoID, revis
 		var counter progress.Counter
 		if bar != nil {
 			sub = bar.StartSub(f.size, "upload "+f.PathInRepo)
+			sub.SetConnTotal(1)
+			sub.AddActiveConn(1)
 			counter = progress.MultiCounter(bar, sub)
 		}
 		err := c.lfsPut(ctx, f, o.Actions.Upload.Href, o.Actions.Upload.Header, counter)
+		sub.AddActiveConn(-1)
 		sub.Finish()
 		if err != nil {
 			return completed, err
@@ -420,7 +423,12 @@ func (c *Client) commit(ctx context.Context, repoType RepoType, repoID, revision
 	if bar != nil {
 		bar.SetLabel(fmt.Sprintf("upload %d/%d", completedFiles, len(files)))
 		sub = bar.StartSub(payloadLen, "commit "+repoID)
-		defer sub.Finish()
+		sub.SetConnTotal(1)
+		sub.AddActiveConn(1)
+		defer func() {
+			sub.AddActiveConn(-1)
+			sub.Finish()
+		}()
 		if regularBytes > 0 && payloadLen > 0 {
 			scaled = &scaledCounter{dst: bar, totalSrc: payloadLen, totalDst: regularBytes}
 			body = progress.ProxyReader(body, sub, scaled)

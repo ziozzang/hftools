@@ -90,7 +90,10 @@ func updateCommand(ctx context.Context, args []string) error {
 	dir := filepath.Dir(exe)
 	fmt.Fprintf(os.Stderr, "downloading %s (%s)...\n", assetName, humanBytes(asset.Size))
 	bar := progress.New(os.Stderr, asset.Size, "update "+assetName)
+	bar.SetConnTotal(1)
+	bar.AddActiveConn(1)
 	tmp, err := selfupdate.DownloadVerifiedWithProgress(ctx, client, asset, want, dir, bar)
+	bar.AddActiveConn(-1)
 	bar.Finish()
 	if err != nil {
 		if errors.Is(err, os.ErrPermission) {

@@ -118,7 +118,8 @@ func verifyBatchCommand(ctx context.Context, args []string) error {
 		}
 		fmt.Fprintf(os.Stderr, "\n[%d/%d] verifying %s\n", i+1, len(repositories), repositoryDir)
 		var repoErrs []string
-		if verr := verifyDirectory(ctx, repositoryDir, *force, int(buffer), *signFlag); verr != nil {
+		batchPrefix := fmt.Sprintf("[%d/%d] ", i+1, len(repositories))
+		if verr := verifyDirectoryWithPrefix(ctx, repositoryDir, *force, int(buffer), *signFlag, batchPrefix); verr != nil {
 			if errors.Is(verr, context.Canceled) {
 				interrupted = true
 				break
@@ -193,6 +194,11 @@ func extraRepoChecks(ctx context.Context, root string, doScan, doVerifySig bool,
 }
 
 func verifyDirectory(ctx context.Context, output string, force bool, buffer int, autoSign bool) error {
+	return verifyDirectoryWithPrefix(ctx, output, force, buffer, autoSign, "")
+}
+
+func verifyDirectoryWithPrefix(ctx context.Context, output string, force bool, buffer int, autoSign bool, batchPrefix string) error {
+	verifyStarted := time.Now()
 	root, err := filepath.Abs(output)
 	if err != nil {
 		return err
@@ -222,7 +228,7 @@ func verifyDirectory(ctx context.Context, output string, force bool, buffer int,
 	}
 	var overall *progress.Bar
 	if len(sortedFiles) > 0 {
-		overall = progress.New(os.Stderr, totalBytes, fmt.Sprintf("verify 0/%d", len(sortedFiles)))
+		overall = progress.New(os.Stderr, totalBytes, fmt.Sprintf("%sverify 0/%d", batchPrefix, len(sortedFiles)))
 		defer overall.Finish()
 	}
 	for i, rec := range sortedFiles {
@@ -232,7 +238,7 @@ func verifyDirectory(ctx context.Context, output string, force bool, buffer int,
 		target, pathErr := download.SafeTarget(root, rec.Path)
 		if pathErr != nil {
 			overall.AddCompleted(rec.Size)
-			overall.SetLabel(fmt.Sprintf("verify %d/%d", i+1, len(sortedFiles)))
+			overall.SetLabel(fmt.Sprintf("%sverify %d/%d", batchPrefix, i+1, len(sortedFiles)))
 			history.Failed++
 			history.Failures = append(history.Failures, pathErr.Error())
 			continue
@@ -240,14 +246,14 @@ func verifyDirectory(ctx context.Context, output string, force bool, buffer int,
 		st, statErr := os.Stat(target)
 		if statErr != nil {
 			overall.AddCompleted(rec.Size)
-			overall.SetLabel(fmt.Sprintf("verify %d/%d", i+1, len(sortedFiles)))
+			overall.SetLabel(fmt.Sprintf("%sverify %d/%d", batchPrefix, i+1, len(sortedFiles)))
 			history.Failed++
 			history.Failures = append(history.Failures, rec.Path+": "+statErr.Error())
 			continue
 		}
 		if !force && rec.LocalSHA1 != "" && st.Mode().IsRegular() && st.Size() == rec.Size && st.ModTime().UnixNano() == rec.ModTimeUnixNano {
 			overall.AddCompleted(rec.Size)
-			overall.SetLabel(fmt.Sprintf("verify %d/%d", i+1, len(sortedFiles)))
+			overall.SetLabel(fmt.Sprintf("%sverify %d/%d", batchPrefix, i+1, len(sortedFiles)))
 			history.Skipped++
 			history.Passed++
 			continue
@@ -256,7 +262,7 @@ func verifyDirectory(ctx context.Context, output string, force bool, buffer int,
 		sub := overall.StartSub(rec.Size, "hash "+rec.Path)
 		hashes, hashErr := download.HashFileSelective(target, rec.Size, buffer, progress.MultiCounter(overall, sub), rec.RemoteLFSSHA256 == "")
 		sub.Finish()
-		overall.SetLabel(fmt.Sprintf("verify %d/%d", i+1, len(sortedFiles)))
+		overall.SetLabel(fmt.Sprintf("%sverify %d/%d", batchPrefix, i+1, len(sortedFiles)))
 		if hashErr != nil || !strings.EqualFold(hashes.SHA256, rec.LocalSHA256) || (rec.LocalSHA1 != "" && !strings.EqualFold(hashes.SHA1, rec.LocalSHA1)) || (rec.RemoteLFSSHA256 != "" && !strings.EqualFold(hashes.SHA256, rec.RemoteLFSSHA256)) || (rec.RemoteLFSSHA256 == "" && rec.RemoteBlobSHA1 != "" && !strings.EqualFold(hashes.GitSHA1, rec.RemoteBlobSHA1)) {
 			history.Failed++
 			msg := rec.Path + ": hash mismatch"
@@ -274,7 +280,7 @@ func verifyDirectory(ctx context.Context, output string, force bool, buffer int,
 		rec.VerificationError, rec.VerificationFailedAt = "", nil
 	}
 	if overall != nil {
-		overall.SetLabel(fmt.Sprintf("verify %d/%d", len(sortedFiles), len(sortedFiles)))
+		overall.SetLabel(fmt.Sprintf("%sverify %d/%d", batchPrefix, len(sortedFiles), len(sortedFiles)))
 		overall.Finish()
 	}
 	history.CompletedAt = time.Now().UTC()
@@ -301,7 +307,7 @@ func verifyDirectory(ctx context.Context, output string, force bool, buffer int,
 			}
 		}
 	}
-	fmt.Printf("verify: passed=%d checked=%d cached=%d failed=%d\n", history.Passed, history.Checked, history.Skipped, history.Failed)
+	fmt.Printf("verify: passed=%d checked=%d cached=%d failed=%d elapsed=%s\n", history.Passed, history.Checked, history.Skipped, history.Failed, progress.FormatDuration(time.Since(verifyStarted)))
 	if history.Failed > 0 {
 		return fmt.Errorf("verification failed:\n  %s", strings.Join(history.Failures, "\n  "))
 	}
