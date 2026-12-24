@@ -1,6 +1,7 @@
 package selfupdate
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -11,6 +12,8 @@ import (
 	"path/filepath"
 	"runtime"
 	"testing"
+
+	"github.com/ziozzang/hftools/internal/progress"
 )
 
 func TestCompareVersions(t *testing.T) {
@@ -118,9 +121,15 @@ func TestUpdateFlow(t *testing.T) {
 		t.Fatalf("temp file left behind after failed verify: %v", entries)
 	}
 
-	tmp, err := DownloadVerified(ctx, client, asset, checks[assetName], dir)
+	var progBuf bytes.Buffer
+	bar := progress.New(&progBuf, asset.Size, "update "+assetName)
+	tmp, err := DownloadVerifiedWithProgress(ctx, client, asset, checks[assetName], dir, bar)
+	bar.Finish()
 	if err != nil {
 		t.Fatalf("download verified: %v", err)
+	}
+	if bar.Done() != int64(len(binary)) {
+		t.Fatalf("bar.Done() = %d, want %d", bar.Done(), len(binary))
 	}
 
 	// Replace a stand-in "current binary".

@@ -17,10 +17,6 @@ import (
 	"github.com/ziozzang/hftools/internal/progress"
 )
 
-type barWriter struct{ bar *progress.Bar }
-
-func (b barWriter) Write(p []byte) (int, error) { b.bar.Add(int64(len(p))); return len(p), nil }
-
 func findSibling(info *hub.RepoInfo, file string) (hub.RepoFile, bool) {
 	for _, f := range info.Siblings {
 		if f.Path == file {
@@ -90,7 +86,7 @@ func getCommand(ctx context.Context, args []string) error {
 	}()
 
 	bar := progress.New(os.Stderr, remote.Size, "get "+file)
-	n, err := client.Fetch(ctx, url, io.MultiWriter(tmp, barWriter{bar}))
+	n, err := client.Fetch(ctx, url, progress.ProxyWriter(tmp, bar))
 	bar.Finish()
 	if err != nil {
 		_ = tmp.Close()
@@ -100,7 +96,14 @@ func getCommand(ctx context.Context, args []string) error {
 		return err
 	}
 	if !*noVerify {
-		hashes, herr := download.HashFileSelective(tmpName, remote.Size, cfg.BufferSize, nil, remote.LFS == nil)
+		var verifyBar *progress.Bar
+		var verifyCounter progress.Counter
+		if remote.Size > 0 {
+			verifyBar = progress.New(os.Stderr, remote.Size, "hash "+file)
+			verifyCounter = verifyBar
+		}
+		hashes, herr := download.HashFileSelective(tmpName, remote.Size, cfg.BufferSize, verifyCounter, remote.LFS == nil)
+		verifyBar.Finish()
 		if herr != nil {
 			return fmt.Errorf("verify %q: %w", file, herr)
 		}

@@ -127,7 +127,7 @@ func TestBatchQueueAndCachedRerun(t *testing.T) {
 		t.Fatalf("repository metadata not archived: %s, %v", metadata, err)
 	}
 	listPath := filepath.Join(base, "models.txt")
-	if err := os.WriteFile(listPath, []byte("; comment\n\n owner/model \n"), 0o600); err != nil {
+	if err := os.WriteFile(listPath, []byte("; semicolon comment\n# hash comment\n\n owner/model \n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	listRoot := filepath.Join(base, "from-list")
@@ -178,7 +178,7 @@ func TestHelpAndVersionAliases(t *testing.T) {
 }
 
 func TestParsePlainModelList(t *testing.T) {
-	q, err := parseQueueData([]byte("\ufeff; comment\n\n  FluidInference/silero-vad-coreml  \n ; another comment\nhttps://huggingface.co/openai-community/gpt2\n"))
+	q, err := parseQueueData([]byte("\ufeff; comment\n# hash comment\n\n  FluidInference/silero-vad-coreml  \n ; another comment\n  # indented hash comment\nhttps://huggingface.co/openai-community/gpt2\n"))
 	if err != nil {
 		t.Fatal(err)
 	}

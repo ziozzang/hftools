@@ -215,31 +215,48 @@ func verifyDirectory(ctx context.Context, output string, force bool, buffer int,
 	}
 	history := state.VerifyHistory{StartedAt: time.Now().UTC(), RepoType: m.RepoType, RepoID: m.RepoID, Revision: m.Revision, CommitSHA: m.CommitSHA, Forced: force}
 	now := time.Now().UTC()
-	for _, rec := range state.SortedFiles(m) {
+	sortedFiles := state.SortedFiles(m)
+	var totalBytes int64
+	for _, rec := range sortedFiles {
+		totalBytes += rec.Size
+	}
+	var overall *progress.Bar
+	if len(sortedFiles) > 0 {
+		overall = progress.New(os.Stderr, totalBytes, fmt.Sprintf("verify 0/%d", len(sortedFiles)))
+		defer overall.Finish()
+	}
+	for i, rec := range sortedFiles {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
 		target, pathErr := download.SafeTarget(root, rec.Path)
 		if pathErr != nil {
+			overall.AddCompleted(rec.Size)
+			overall.SetLabel(fmt.Sprintf("verify %d/%d", i+1, len(sortedFiles)))
 			history.Failed++
 			history.Failures = append(history.Failures, pathErr.Error())
 			continue
 		}
 		st, statErr := os.Stat(target)
 		if statErr != nil {
+			overall.AddCompleted(rec.Size)
+			overall.SetLabel(fmt.Sprintf("verify %d/%d", i+1, len(sortedFiles)))
 			history.Failed++
 			history.Failures = append(history.Failures, rec.Path+": "+statErr.Error())
 			continue
 		}
 		if !force && rec.LocalSHA1 != "" && st.Mode().IsRegular() && st.Size() == rec.Size && st.ModTime().UnixNano() == rec.ModTimeUnixNano {
+			overall.AddCompleted(rec.Size)
+			overall.SetLabel(fmt.Sprintf("verify %d/%d", i+1, len(sortedFiles)))
 			history.Skipped++
 			history.Passed++
 			continue
 		}
 		history.Checked++
-		bar := progress.New(os.Stderr, rec.Size, "verify "+rec.Path)
-		hashes, hashErr := download.HashFileSelective(target, rec.Size, buffer, bar, rec.RemoteLFSSHA256 == "")
-		bar.Finish()
+		sub := overall.StartSub(rec.Size, "hash "+rec.Path)
+		hashes, hashErr := download.HashFileSelective(target, rec.Size, buffer, progress.MultiCounter(overall, sub), rec.RemoteLFSSHA256 == "")
+		sub.Finish()
+		overall.SetLabel(fmt.Sprintf("verify %d/%d", i+1, len(sortedFiles)))
 		if hashErr != nil || !strings.EqualFold(hashes.SHA256, rec.LocalSHA256) || (rec.LocalSHA1 != "" && !strings.EqualFold(hashes.SHA1, rec.LocalSHA1)) || (rec.RemoteLFSSHA256 != "" && !strings.EqualFold(hashes.SHA256, rec.RemoteLFSSHA256)) || (rec.RemoteLFSSHA256 == "" && rec.RemoteBlobSHA1 != "" && !strings.EqualFold(hashes.GitSHA1, rec.RemoteBlobSHA1)) {
 			history.Failed++
 			msg := rec.Path + ": hash mismatch"
@@ -255,6 +272,10 @@ func verifyDirectory(ctx context.Context, output string, force bool, buffer int,
 		rec.LocalSHA256, rec.LocalSHA1, rec.LocalGitSHA1 = hashes.SHA256, hashes.SHA1, hashes.GitSHA1
 		rec.ModTimeUnixNano, rec.VerifiedAt = st.ModTime().UnixNano(), now
 		rec.VerificationError, rec.VerificationFailedAt = "", nil
+	}
+	if overall != nil {
+		overall.SetLabel(fmt.Sprintf("verify %d/%d", len(sortedFiles), len(sortedFiles)))
+		overall.Finish()
 	}
 	history.CompletedAt = time.Now().UTC()
 	if history.Failed == 0 {

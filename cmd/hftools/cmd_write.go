@@ -11,6 +11,7 @@ import (
 	"strings"
 
 	"github.com/ziozzang/hftools/internal/hub"
+	"github.com/ziozzang/hftools/internal/progress"
 )
 
 // requireToken returns the resolved token or a helpful error for write commands.
@@ -310,7 +311,18 @@ func uploadCommand(ctx context.Context, args []string) error {
 			}
 		}
 	}
-	res, err := client.Upload(ctx, rt, repoID, cfg.Revision, files, *message, *description)
+	var totalUploadBytes int64
+	for _, f := range files {
+		st, err := os.Stat(f.LocalPath)
+		if err != nil {
+			return err
+		}
+		totalUploadBytes += st.Size()
+	}
+	bar := progress.New(os.Stderr, totalUploadBytes, fmt.Sprintf("upload 0/%d", len(files)))
+	defer bar.Finish()
+	res, err := client.UploadWithProgress(ctx, rt, repoID, cfg.Revision, files, *message, *description, bar)
+	bar.Finish()
 	if err != nil {
 		return err
 	}

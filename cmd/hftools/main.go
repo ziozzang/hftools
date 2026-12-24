@@ -12,7 +12,7 @@ import (
 	"syscall"
 )
 
-const version = "0.15.1"
+const version = "0.16.0"
 
 type settings struct {
 	Endpoint              string   `json:"endpoint"`

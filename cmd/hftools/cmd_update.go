@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/ziozzang/hftools/internal/progress"
 	"github.com/ziozzang/hftools/internal/selfupdate"
 )
 
@@ -88,7 +89,9 @@ func updateCommand(ctx context.Context, args []string) error {
 	}
 	dir := filepath.Dir(exe)
 	fmt.Fprintf(os.Stderr, "downloading %s (%s)...\n", assetName, humanBytes(asset.Size))
-	tmp, err := selfupdate.DownloadVerified(ctx, client, asset, want, dir)
+	bar := progress.New(os.Stderr, asset.Size, "update "+assetName)
+	tmp, err := selfupdate.DownloadVerifiedWithProgress(ctx, client, asset, want, dir, bar)
+	bar.Finish()
 	if err != nil {
 		if errors.Is(err, os.ErrPermission) {
 			return fmt.Errorf("cannot write to %s: %w\nre-run with elevated privileges, or download manually from https://github.com/%s/releases", dir, err, *repo)

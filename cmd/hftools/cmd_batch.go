@@ -26,7 +26,7 @@ func batchCommand(ctx context.Context, args []string) error {
 	cfg.Sign = homeAutoSign()
 	addTransferFlags(fs, &cfg, &configPath)
 	fs.StringVar(&queuePath, "queue", "", "JSON queue or line-based repository list")
-	fs.StringVar(&listPath, "list", "", "line-based repository list (';' comments and blank lines allowed)")
+	fs.StringVar(&listPath, "list", "", "line-based repository list (';' or '#' comments and blank lines allowed)")
 	fs.StringVar(&outputRoot, "output-root", "", "root for automatically named repository directories")
 	fs.StringVar(&defaultRepoType, "type", "model", "repository type for list entries: model or dataset")
 	fs.BoolVar(&continueOnError, "continue-on-error", false, "continue with remaining jobs after a failure")
@@ -145,7 +145,7 @@ func parseQueueData(data []byte) (queueFile, error) {
 	scanner.Buffer(make([]byte, 64<<10), 1<<20)
 	for lineNumber := 1; scanner.Scan(); lineNumber++ {
 		line := strings.TrimSpace(scanner.Text())
-		if line == "" || strings.HasPrefix(line, ";") {
+		if line == "" || strings.HasPrefix(line, ";") || strings.HasPrefix(line, "#") {
 			continue
 		}
 		repoID, err := hub.NormalizeRepoID(line)

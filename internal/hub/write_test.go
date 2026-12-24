@@ -2,6 +2,7 @@ package hub
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"io"
@@ -11,6 +12,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/ziozzang/hftools/internal/progress"
 )
 
 func TestCreateDeleteRepoAndTag(t *testing.T) {
@@ -211,5 +214,27 @@ func TestUploadFlow(t *testing.T) {
 	}
 	if !haveHeader || !haveFile || !haveLFS {
 		t.Fatalf("commit lines missing: header=%v file=%v lfs=%v", haveHeader, haveFile, haveLFS)
+	}
+
+	// Verify UploadWithProgress reports exact total bytes across regular + LFS files.
+	var progBuf bytes.Buffer
+	totalBytes := int64(len(`{"ok":true}`) + len(bigContent))
+	bar := progress.New(&progBuf, totalBytes, "upload 0/2")
+	res2, err := c.UploadWithProgress(context.Background(), RepoTypeModel, "owner/repo", "main", []UploadFile{
+		{LocalPath: smallPath, PathInRepo: "config.json"},
+		{LocalPath: bigPath, PathInRepo: "weights.bin"},
+	}, "msg", "desc", bar)
+	bar.Finish()
+	if err != nil {
+		t.Fatalf("upload with progress: %v", err)
+	}
+	if res2 == nil || res2.CommitURL == "" {
+		t.Fatalf("commit result = %+v", res2)
+	}
+	if bar.Done() != totalBytes {
+		t.Fatalf("bar.Done() = %d, want %d", bar.Done(), totalBytes)
+	}
+	if !strings.Contains(progBuf.String(), "100.00%") {
+		t.Fatalf("expected progress output to reach 100.00%%, got: %s", progBuf.String())
 	}
 }

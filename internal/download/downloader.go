@@ -163,10 +163,16 @@ func (d *Downloader) Download(ctx context.Context, repoID, commitSHA string, rem
 	}
 	var contribution atomic.Int64
 	contribution.Store(already)
+	var fileBar *progress.SubBar
+	var counter progress.Counter = bar
 	if ownedBar {
 		bar.SetDone(already)
 	} else {
 		bar.AddCompleted(already)
+		fileBar = bar.StartSub(remote.Size, "fetch "+remote.Path)
+		fileBar.SetDone(already)
+		defer fileBar.Finish()
+		counter = progress.MultiCounter(bar, fileBar)
 	}
 	if already > 0 && d.OnResumedBytes != nil {
 		d.OnResumedBytes(already)
@@ -187,7 +193,7 @@ func (d *Downloader) Download(ctx context.Context, repoID, commitSHA string, rem
 		wg.Add(1)
 		go func(index int) {
 			defer wg.Done()
-			if err := d.downloadSegment(workCtx, f, repoID, commitSHA, remote.Path, t, index, bar, &contribution); err != nil {
+			if err := d.downloadSegment(workCtx, f, repoID, commitSHA, remote.Path, t, index, bar, counter, &contribution); err != nil {
 				select {
 				case errCh <- err:
 				default:
@@ -198,6 +204,9 @@ func (d *Downloader) Download(ctx context.Context, repoID, commitSHA string, rem
 	}
 	wg.Wait()
 	close(errCh)
+	if fileBar != nil {
+		fileBar.Finish()
+	}
 	if ownedBar {
 		bar.Finish()
 	}
@@ -217,14 +226,21 @@ func (d *Downloader) Download(ctx context.Context, repoID, commitSHA string, rem
 	closed = true
 
 	var verifyBar *progress.Bar
+	var verifySub *progress.SubBar
+	var hashCounter progress.Counter
 	if ownedBar {
 		verifyBar = progress.New(os.Stderr, remote.Size, "hash "+remote.Path)
+		hashCounter = verifyBar
 	} else {
-		bar.SetLabel("hash " + remote.Path)
+		verifySub = bar.StartSub(remote.Size, "hash "+remote.Path)
+		hashCounter = verifySub
 	}
-	hashes, err := HashFileSelective(dataPath, remote.Size, d.Options.BufferSize, verifyBar, remote.LFS == nil)
+	hashes, err := HashFileSelective(dataPath, remote.Size, d.Options.BufferSize, hashCounter, remote.LFS == nil)
 	if verifyBar != nil {
 		verifyBar.Finish()
+	}
+	if verifySub != nil {
+		verifySub.Finish()
 	}
 	if err != nil {
 		return Hashes{}, err
@@ -259,7 +275,7 @@ func (d *Downloader) Download(ctx context.Context, repoID, commitSHA string, rem
 	return hashes, nil
 }
 
-func (d *Downloader) downloadSegment(ctx context.Context, f *os.File, repoID, commitSHA, remotePath string, t *tracker, index int, bar *progress.Bar, contribution *atomic.Int64) error {
+func (d *Downloader) downloadSegment(ctx context.Context, f *os.File, repoID, commitSHA, remotePath string, t *tracker, index int, bar *progress.Bar, counter progress.Counter, contribution *atomic.Int64) error {
 	bufSize := d.Options.BufferSize
 	if bufSize < 32<<10 {
 		bufSize = 32 << 10
@@ -346,7 +362,9 @@ func (d *Downloader) downloadSegment(ctx context.Context, f *os.File, repoID, co
 					if err := t.update(index, pos, false); err != nil {
 						return false, err
 					}
-					bar.Add(int64(n))
+					if counter != nil {
+						counter.Add(int64(n))
+					}
 					contribution.Add(int64(n))
 					if d.OnNetworkBytes != nil {
 						d.OnNetworkBytes(int64(n))
@@ -573,14 +591,14 @@ func (t *tracker) save() error {
 	return state.SaveJSONAtomic(t.path, t.state)
 }
 
-func HashFile(path string, expectedSize int64, bufferSize int, bar *progress.Bar) (Hashes, error) {
+func HashFile(path string, expectedSize int64, bufferSize int, bar progress.Counter) (Hashes, error) {
 	return HashFileSelective(path, expectedSize, bufferSize, bar, true)
 }
 
 // HashFileSelective always computes raw-content SHA-256 and SHA-1. Git blob
 // SHA-1 can be disabled for LFS objects, whose authoritative remote hash is
 // already SHA-256.
-func HashFileSelective(path string, expectedSize int64, bufferSize int, bar *progress.Bar, computeGitSHA1 bool) (Hashes, error) {
+func HashFileSelective(path string, expectedSize int64, bufferSize int, bar progress.Counter, computeGitSHA1 bool) (Hashes, error) {
 	f, err := os.Open(path)
 	if err != nil {
 		return Hashes{}, err
@@ -739,7 +757,7 @@ func ensureSafeParent(root, parent string) error {
 	return nil
 }
 
-type progressWriter struct{ bar *progress.Bar }
+type progressWriter struct{ bar progress.Counter }
 
 func (w progressWriter) Write(p []byte) (int, error) { w.bar.Add(int64(len(p))); return len(p), nil }
 

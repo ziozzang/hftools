@@ -140,14 +140,22 @@ func verifyExisting(path string, remote hub.RepoFile, bufferSize int, sharedBar 
 	if err != nil || !st.Mode().IsRegular() || st.Size() != remote.Size {
 		return download.Hashes{}, false
 	}
-	bar := sharedBar
-	ownedBar := bar == nil
-	if ownedBar {
-		bar = progress.New(os.Stderr, remote.Size, "check "+remote.Path)
+	var ownedBar *progress.Bar
+	var subBar *progress.SubBar
+	var counter progress.Counter
+	if sharedBar == nil {
+		ownedBar = progress.New(os.Stderr, remote.Size, "check "+remote.Path)
+		counter = ownedBar
+	} else {
+		subBar = sharedBar.StartSub(remote.Size, "scan "+remote.Path)
+		counter = subBar
 	}
-	hashes, err := download.HashFileSelective(path, remote.Size, bufferSize, bar, remote.LFS == nil)
-	if ownedBar {
-		bar.Finish()
+	hashes, err := download.HashFileSelective(path, remote.Size, bufferSize, counter, remote.LFS == nil)
+	if ownedBar != nil {
+		ownedBar.Finish()
+	}
+	if subBar != nil {
+		subBar.Finish()
 	}
 	return hashes, err == nil && download.CheckHashes(remote, hashes) == nil
 }

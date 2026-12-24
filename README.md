@@ -227,10 +227,11 @@ are processed sequentially and are never loaded into memory in full.
 ## Plain-text batch lists
 
 Put one repository ID per line. Blank lines and lines whose first non-space
-character is `;` are ignored.
+character is `;` or `#` are ignored.
 
 ```text
-; Models to mirror
+# Models to mirror (';' comments are also supported)
+; Comment out entries temporarily with '#' or ';'
 
 FluidInference/silero-vad-coreml
 openai-community/gpt2

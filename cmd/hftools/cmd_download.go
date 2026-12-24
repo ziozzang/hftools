@@ -346,7 +346,7 @@ func syncRepository(ctx context.Context, cfg settings, repoID string, repoType h
 	if err := saveDownloadCheckpoint(manifestPath, root, m); err != nil {
 		return err
 	}
-	overall := progress.New(os.Stderr, total, fmt.Sprintf("%d/%d ready", cachedFiles, len(files)))
+	overall := progress.New(os.Stderr, total, fmt.Sprintf("total %d/%d", cachedFiles, len(files)))
 	overall.SetDone(cachedBytes)
 	defer overall.Finish()
 	var networkBytes, resumedBytes atomic.Int64
@@ -373,18 +373,16 @@ func syncRepository(ctx context.Context, cfg settings, repoID string, repoType h
 			overall.Logf("[%d/%d] cached %s\n", i+1, len(files), remote.Path)
 			continue
 		}
-		overall.SetLabel(fmt.Sprintf("scan %d/%d %s", completedFiles+1, len(files), remote.Path))
-		beforeScan := overall.Done()
 		hashes, existingOK := verifyExisting(target, remote, cfg.BufferSize, overall)
-		scannedBytes := overall.Done() - beforeScan
 		if existingOK {
+			overall.AddCompleted(remote.Size)
 			m.Files[remote.Path], err = makeRecord(target, remote, hashes, info.SHA)
 			if err != nil {
 				return err
 			}
 			verifiedExisting++
 			completedFiles++
-			overall.SetLabel(fmt.Sprintf("%d/%d ready", completedFiles, len(files)))
+			overall.SetLabel(fmt.Sprintf("total %d/%d", completedFiles, len(files)))
 			m.UpdatedAt = time.Now().UTC()
 			if err := saveDownloadCheckpoint(manifestPath, root, m); err != nil {
 				return err
@@ -392,10 +390,7 @@ func syncRepository(ctx context.Context, cfg settings, repoID string, repoType h
 			overall.Logf("[%d/%d] verified existing %s\n", i+1, len(files), remote.Path)
 			continue
 		}
-		if scannedBytes > 0 {
-			overall.Add(-scannedBytes)
-		}
-		overall.SetLabel(fmt.Sprintf("fetch %d/%d %s", completedFiles+1, len(files), remote.Path))
+		overall.SetLabel(fmt.Sprintf("total %d/%d", completedFiles, len(files)))
 		overall.Logf("[%d/%d] fetching %s (%s)\n", i+1, len(files), remote.Path, humanBytes(remote.Size))
 		hashes, err := d.Download(ctx, repoID, info.SHA, remote)
 		if err != nil {
@@ -407,7 +402,7 @@ func syncRepository(ctx context.Context, cfg settings, repoID string, repoType h
 		}
 		downloadedFiles++
 		completedFiles++
-		overall.SetLabel(fmt.Sprintf("%d/%d ready", completedFiles, len(files)))
+		overall.SetLabel(fmt.Sprintf("total %d/%d", completedFiles, len(files)))
 		m.UpdatedAt = time.Now().UTC()
 		if err := saveDownloadCheckpoint(manifestPath, root, m); err != nil {
 			return err

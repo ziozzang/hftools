@@ -17,6 +17,8 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+
+	"github.com/ziozzang/hftools/internal/progress"
 )
 
 // DefaultAPIBase is the GitHub REST API root.
@@ -202,6 +204,12 @@ func Checksums(ctx context.Context, client *http.Client, rel *Release) (map[stri
 // against wantSHA, and returns the temp file path. The caller renames it into
 // place (or removes it). On any error the temp file is cleaned up.
 func DownloadVerified(ctx context.Context, client *http.Client, asset Asset, wantSHA, dir string) (string, error) {
+	return DownloadVerifiedWithProgress(ctx, client, asset, wantSHA, dir, nil)
+}
+
+// DownloadVerifiedWithProgress behaves like DownloadVerified and reports
+// downloaded bytes to counter when non-nil.
+func DownloadVerifiedWithProgress(ctx context.Context, client *http.Client, asset Asset, wantSHA, dir string, counter progress.Counter) (string, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, asset.URL, nil)
 	if err != nil {
 		return "", err
@@ -221,7 +229,11 @@ func DownloadVerified(ctx context.Context, client *http.Client, asset Asset, wan
 	}
 	tmpName := tmp.Name()
 	h := sha256.New()
-	if _, err := io.Copy(io.MultiWriter(tmp, h), resp.Body); err != nil {
+	dst := io.MultiWriter(tmp, h)
+	if counter != nil {
+		dst = io.MultiWriter(tmp, h, progress.ProxyWriter(nil, counter))
+	}
+	if _, err := io.Copy(dst, resp.Body); err != nil {
 		_ = tmp.Close()
 		_ = os.Remove(tmpName)
 		return "", err

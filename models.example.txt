@@ -1,8 +1,8 @@
-; Add one Hugging Face model per line.
-; Blank lines and lines beginning with a semicolon are ignored.
+# Add one Hugging Face model per line.
+; Blank lines and lines beginning with '#' or ';' are ignored.
 
 FluidInference/silero-vad-coreml
 hf-internal-testing/tiny-random-bert
 
-; Full Hugging Face URLs are also accepted.
+# Full Hugging Face URLs are also accepted.
 https://huggingface.co/openai-community/gpt2

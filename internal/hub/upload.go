@@ -14,6 +14,8 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+
+	"github.com/ziozzang/hftools/internal/progress"
 )
 
 // UploadFile is a local file to publish at PathInRepo.
@@ -39,6 +41,12 @@ const lfsSampleSize = 512
 // Upload publishes files to repoID@revision in a single commit, sending large
 // files through Git LFS and small files inline. revision must already exist.
 func (c *Client) Upload(ctx context.Context, repoType RepoType, repoID, revision string, files []UploadFile, message, description string) (*CommitResult, error) {
+	return c.UploadWithProgress(ctx, repoType, repoID, revision, files, message, description, nil)
+}
+
+// UploadWithProgress behaves like Upload and reports hashing and network
+// transfer progress to bar when non-nil.
+func (c *Client) UploadWithProgress(ctx context.Context, repoType RepoType, repoID, revision string, files []UploadFile, message, description string, bar *progress.Bar) (*CommitResult, error) {
 	if err := repoType.Validate(); err != nil {
 		return nil, err
 	}
@@ -70,16 +78,31 @@ func (c *Client) Upload(ctx context.Context, repoType RepoType, repoID, revision
 		if !files[i].lfs {
 			continue
 		}
-		sum, err := fileSHA256(files[i].LocalPath)
+		var hashSub *progress.SubBar
+		var hashCounter progress.Counter
+		if bar != nil {
+			hashSub = bar.StartSub(files[i].size, "hash "+files[i].PathInRepo)
+			hashCounter = hashSub
+		}
+		sum, err := fileSHA256Progress(files[i].LocalPath, hashCounter)
+		hashSub.Finish()
 		if err != nil {
 			return nil, err
 		}
 		files[i].sha256 = sum
 	}
-	if err := c.uploadLFS(ctx, repoType, repoID, revision, files); err != nil {
+	completedFiles, err := c.uploadLFS(ctx, repoType, repoID, revision, files, bar)
+	if err != nil {
 		return nil, err
 	}
-	return c.commit(ctx, repoType, repoID, revision, files, message, description)
+	res, err := c.commit(ctx, repoType, repoID, revision, files, message, description, bar, completedFiles)
+	if err != nil {
+		return nil, err
+	}
+	if bar != nil {
+		bar.SetLabel(fmt.Sprintf("upload %d/%d", len(files), len(files)))
+	}
+	return res, nil
 }
 
 func (c *Client) preupload(ctx context.Context, repoType RepoType, repoID, revision string, files []UploadFile) error {
@@ -118,7 +141,7 @@ func (c *Client) preupload(ctx context.Context, repoType RepoType, repoID, revis
 	return nil
 }
 
-func (c *Client) uploadLFS(ctx context.Context, repoType RepoType, repoID, revision string, files []UploadFile) error {
+func (c *Client) uploadLFS(ctx context.Context, repoType RepoType, repoID, revision string, files []UploadFile, bar *progress.Bar) (int, error) {
 	var lfsFiles []*UploadFile
 	for i := range files {
 		if files[i].lfs {
@@ -126,7 +149,7 @@ func (c *Client) uploadLFS(ctx context.Context, repoType RepoType, repoID, revis
 		}
 	}
 	if len(lfsFiles) == 0 {
-		return nil
+		return 0, nil
 	}
 	type objID struct {
 		OID  string `json:"oid"`
@@ -148,19 +171,19 @@ func (c *Client) uploadLFS(ctx context.Context, repoType RepoType, repoID, revis
 	batchURL := c.Endpoint + repoType.pathPrefix() + "/" + escapeRepo(repoID) + ".git/info/lfs/objects/batch"
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, batchURL, bytes.NewReader(b))
 	if err != nil {
-		return err
+		return 0, err
 	}
 	c.setHeaders(req)
 	req.Header.Set("Accept", "application/vnd.git-lfs+json")
 	req.Header.Set("Content-Type", "application/vnd.git-lfs+json")
 	resp, err := c.HTTP.Do(req)
 	if err != nil {
-		return fmt.Errorf("lfs batch: %w", err)
+		return 0, fmt.Errorf("lfs batch: %w", err)
 	}
 	body, _ := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
 	resp.Body.Close()
 	if resp.StatusCode/100 != 2 {
-		return fmt.Errorf("lfs batch: HTTP %s: %s", resp.Status, strings.TrimSpace(string(body)))
+		return 0, fmt.Errorf("lfs batch: HTTP %s: %s", resp.Status, strings.TrimSpace(string(body)))
 	}
 	var batch struct {
 		Objects []struct {
@@ -183,47 +206,70 @@ func (c *Client) uploadLFS(ctx context.Context, repoType RepoType, repoID, revis
 		} `json:"objects"`
 	}
 	if err := json.Unmarshal(body, &batch); err != nil {
-		return fmt.Errorf("lfs batch decode: %w", err)
+		return 0, fmt.Errorf("lfs batch decode: %w", err)
 	}
 	byOID := map[string]*UploadFile{}
 	for _, f := range lfsFiles {
 		byOID[f.sha256] = f
 	}
+	completed := 0
 	for _, o := range batch.Objects {
 		if o.Error != nil {
-			return fmt.Errorf("lfs object %s: %s", o.OID, o.Error.Message)
-		}
-		if o.Actions.Upload == nil {
-			continue // already present on the server
+			return completed, fmt.Errorf("lfs object %s: %s", o.OID, o.Error.Message)
 		}
 		f := byOID[o.OID]
 		if f == nil {
 			continue
 		}
-		if err := c.lfsPut(ctx, f, o.Actions.Upload.Href, o.Actions.Upload.Header); err != nil {
-			return err
+		if o.Actions.Upload == nil {
+			// Already present on the server; count as completed without inflating speed.
+			completed++
+			if bar != nil {
+				bar.AddCompleted(f.size)
+				bar.SetLabel(fmt.Sprintf("upload %d/%d", completed, len(files)))
+			}
+			continue
+		}
+		var sub *progress.SubBar
+		var counter progress.Counter
+		if bar != nil {
+			sub = bar.StartSub(f.size, "upload "+f.PathInRepo)
+			counter = progress.MultiCounter(bar, sub)
+		}
+		err := c.lfsPut(ctx, f, o.Actions.Upload.Href, o.Actions.Upload.Header, counter)
+		sub.Finish()
+		if err != nil {
+			return completed, err
 		}
 		if o.Actions.Verify != nil {
 			if err := c.lfsVerify(ctx, o.Actions.Verify.Href, f.sha256, f.size); err != nil {
-				return err
+				return completed, err
 			}
 		}
+		completed++
+		if bar != nil {
+			bar.SetLabel(fmt.Sprintf("upload %d/%d", completed, len(files)))
+		}
 	}
-	return nil
+	return completed, nil
 }
 
 // lfsPut uploads a single object, either as one PUT (basic) or as several
 // presigned part PUTs followed by a completion POST (multipart).
-func (c *Client) lfsPut(ctx context.Context, f *UploadFile, href string, header map[string]string) error {
+func (c *Client) lfsPut(ctx context.Context, f *UploadFile, href string, header map[string]string, counter progress.Counter) error {
 	if cs, ok := header["chunk_size"]; ok {
-		return c.lfsMultipart(ctx, f, href, header, cs)
+		return c.lfsMultipart(ctx, f, href, header, cs, counter)
 	}
 	file, err := os.Open(f.LocalPath)
 	if err != nil {
 		return err
 	}
 	defer file.Close()
-	req, err := http.NewRequestWithContext(ctx, http.MethodPut, href, file)
+	var body io.Reader = file
+	if counter != nil {
+		body = progress.ProxyReader(file, counter)
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPut, href, body)
 	if err != nil {
 		return err
 	}
@@ -244,7 +290,7 @@ func (c *Client) lfsPut(ctx context.Context, f *UploadFile, href string, header 
 	return nil
 }
 
-func (c *Client) lfsMultipart(ctx context.Context, f *UploadFile, completionHref string, header map[string]string, chunkSizeStr string) error {
+func (c *Client) lfsMultipart(ctx context.Context, f *UploadFile, completionHref string, header map[string]string, chunkSizeStr string, counter progress.Counter) error {
 	chunkSize, err := strconv.ParseInt(chunkSizeStr, 10, 64)
 	if err != nil || chunkSize <= 0 {
 		return fmt.Errorf("invalid multipart chunk_size %q", chunkSizeStr)
@@ -280,7 +326,11 @@ func (c *Client) lfsMultipart(ctx context.Context, f *UploadFile, completionHref
 			break
 		}
 		partURL := header[strconv.Itoa(n)]
-		req, err := http.NewRequestWithContext(ctx, http.MethodPut, partURL, bytes.NewReader(buf[:read]))
+		var partBody io.Reader = bytes.NewReader(buf[:read])
+		if counter != nil {
+			partBody = progress.ProxyReader(partBody, counter)
+		}
+		req, err := http.NewRequestWithContext(ctx, http.MethodPut, partURL, partBody)
 		if err != nil {
 			return err
 		}
@@ -339,13 +389,14 @@ func (c *Client) lfsVerify(ctx context.Context, href, oid string, size int64) er
 
 // commit builds the NDJSON commit payload and posts it. It is not retried: a
 // network error after the server committed must not create a second commit.
-func (c *Client) commit(ctx context.Context, repoType RepoType, repoID, revision string, files []UploadFile, message, description string) (*CommitResult, error) {
+func (c *Client) commit(ctx context.Context, repoType RepoType, repoID, revision string, files []UploadFile, message, description string, bar *progress.Bar, completedFiles int) (*CommitResult, error) {
 	var buf bytes.Buffer
 	enc := json.NewEncoder(&buf)
 	if message == "" {
 		message = fmt.Sprintf("Upload %d file(s) with hftools", len(files))
 	}
 	_ = enc.Encode(map[string]any{"key": "header", "value": map[string]any{"summary": message, "description": description}})
+	var regularBytes int64
 	for _, f := range files {
 		if f.lfs {
 			_ = enc.Encode(map[string]any{"key": "lfsFile", "value": map[string]any{
@@ -353,6 +404,7 @@ func (c *Client) commit(ctx context.Context, repoType RepoType, repoID, revision
 			}})
 			continue
 		}
+		regularBytes += f.size
 		content, err := os.ReadFile(f.LocalPath)
 		if err != nil {
 			return nil, err
@@ -361,11 +413,27 @@ func (c *Client) commit(ctx context.Context, repoType RepoType, repoID, revision
 			"path": f.PathInRepo, "encoding": "base64", "content": base64.StdEncoding.EncodeToString(content),
 		}})
 	}
+	payloadLen := int64(buf.Len())
+	var body io.Reader = bytes.NewReader(buf.Bytes())
+	var sub *progress.SubBar
+	var scaled *scaledCounter
+	if bar != nil {
+		bar.SetLabel(fmt.Sprintf("upload %d/%d", completedFiles, len(files)))
+		sub = bar.StartSub(payloadLen, "commit "+repoID)
+		defer sub.Finish()
+		if regularBytes > 0 && payloadLen > 0 {
+			scaled = &scaledCounter{dst: bar, totalSrc: payloadLen, totalDst: regularBytes}
+			body = progress.ProxyReader(body, sub, scaled)
+		} else {
+			body = progress.ProxyReader(body, sub)
+		}
+	}
 	u := c.Endpoint + "/api/" + repoType.Collection() + "/" + escapeRepo(repoID) + "/commit/" + revision
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, u, bytes.NewReader(buf.Bytes()))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, u, body)
 	if err != nil {
 		return nil, err
 	}
+	req.ContentLength = payloadLen
 	c.setHeaders(req)
 	req.Header.Set("Content-Type", "application/x-ndjson")
 	resp, err := c.HTTP.Do(req)
@@ -377,9 +445,47 @@ func (c *Client) commit(ctx context.Context, repoType RepoType, repoID, revision
 	if resp.StatusCode/100 != 2 {
 		return nil, fmt.Errorf("commit: HTTP %s: %s", resp.Status, strings.TrimSpace(string(respBody)))
 	}
+	if scaled != nil {
+		scaled.Flush()
+	}
 	var out CommitResult
 	_ = json.Unmarshal(respBody, &out)
 	return &out, nil
+}
+
+// scaledCounter maps wire bytes from a base64-encoded commit payload back onto
+// the original file byte total so the overall bar stays accurate.
+type scaledCounter struct {
+	dst      progress.Counter
+	totalSrc int64
+	totalDst int64
+	seenSrc  int64
+	emitted  int64
+}
+
+func (sc *scaledCounter) Add(n int64) {
+	if sc == nil || n <= 0 || sc.totalSrc <= 0 {
+		return
+	}
+	sc.seenSrc += n
+	target := sc.seenSrc * sc.totalDst / sc.totalSrc
+	if target > sc.totalDst {
+		target = sc.totalDst
+	}
+	if delta := target - sc.emitted; delta > 0 {
+		sc.emitted = target
+		sc.dst.Add(delta)
+	}
+}
+
+func (sc *scaledCounter) Flush() {
+	if sc == nil {
+		return
+	}
+	if rem := sc.totalDst - sc.emitted; rem > 0 {
+		sc.emitted = sc.totalDst
+		sc.dst.Add(rem)
+	}
 }
 
 func readSample(path string, n int) ([]byte, error) {
@@ -396,14 +502,18 @@ func readSample(path string, n int) ([]byte, error) {
 	return buf[:read], nil
 }
 
-func fileSHA256(path string) (string, error) {
+func fileSHA256Progress(path string, counter progress.Counter) (string, error) {
 	f, err := os.Open(path)
 	if err != nil {
 		return "", err
 	}
 	defer f.Close()
 	h := sha256.New()
-	if _, err := io.Copy(h, f); err != nil {
+	var src io.Reader = f
+	if counter != nil {
+		src = progress.ProxyReader(f, counter)
+	}
+	if _, err := io.Copy(h, src); err != nil {
 		return "", err
 	}
 	return hex.EncodeToString(h.Sum(nil)), nil
